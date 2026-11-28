@@ -54,3 +54,23 @@ def test_title_variants():
     assert parse_title("2025년도 1학기 종합설계프로젝트 설명회 안내") == Term(2025, "1")
     assert parse_title("2025학년 1학기 강의개선 설문") == Term(2025, "1")
     assert parse_title("[TUTOR] 2025 동계 계절학기 튜터 추가모집") == Term(2025, "겨울")
+
+
+def test_graduation_cohort_titles_map_to_term():
+    assert parse_title("[글솝-졸업] 졸업예정자 준비 사항 안내_27년 2월 예정자 필독") == Term(
+        2026, "2"
+    )
+    assert parse_title("[2027.2월 졸업예정자필독] 플솝 졸업요건확인서") == Term(2026, "2")
+    assert parse_title("[졸업] 2026년 8월 졸업예정자의 학사학위취득 유예") == Term(2026, "1")
+    assert parse_title("[졸업] 2026년 8월 학위수여식 가운대여") == Term(2026)
+
+
+def test_student_id_is_not_a_term():
+    assert parse_title("[2023학번이상 필독] 플솝 졸업요건 TOPCIT 성적표 제출") is None
+    assert parse_title("[인컴] 2026학년도 편입(2024학번) 이수과목 심사") == Term(2026)
+    assert parse_question("2023학번인데 졸업요건이 뭐야?") is None
+
+
+def test_graduation_cohort_in_question():
+    assert parse_question("인컴 2027년 2월 졸업예정자는 뭘 해야 돼?") == Term(2026, "2")
+    assert parse_question("2026년 8월 졸업예정자인데 졸업을 미루고 싶어") == Term(2026, "1")

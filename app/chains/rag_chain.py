@@ -186,6 +186,8 @@ def _search_collection(collection: Any, vector: list[float], top_k: int) -> list
 CANDIDATE_FACTOR = 4
 # 기준 학기 자료가 빠진 다른 학기 자료보다 이만큼(cosine 거리)까지 멀어도 같은 주제로 본다.
 RELEVANCE_MARGIN = 0.05
+# 오래된 연도 공지를 몇 칸 뒤로 미룰지. 질문과 아주 가까운 옛 공지(그 주제의 유일한 공지)는 top_k에 남는다.
+STALE_RANK_SHIFT = 3
 MAX_TERM_OPTIONS = 3
 MAX_CHUNKS_PER_SOURCE = (
     2  # top_k 안에서 한 공지·강의계획서가 차지할 수 있는 청크 수  # 되물을 때 보여줄 학기 수
@@ -226,6 +228,21 @@ def _excluded(term: Term | None, target: Term, explicit: bool) -> bool:
     if term.season is None:
         return explicit and term.year != target.year
     return not target.matches(term)
+
+
+def _stale(term: Term | None, target: Term, explicit: bool) -> bool:
+    """연도만 있고 기준 연도보다 오래된 자료. 그 주제의 최신 공지일 수도 있어 빼지 않고 순위만 미룬다."""
+    return not explicit and term is not None and term.season is None and term.year < target.year
+
+
+def _demote_stale(candidates: list[Document], target: Term, explicit: bool) -> list[Document]:
+    """제목의 45%가 연도만 있어 몇 년 전 공지가 최신 질문의 top_k를 채우던 것을 막는다."""
+    keyed = []
+    for rank, doc in enumerate(candidates):
+        stale = _stale(doc_term(doc), target, explicit)
+        # 같은 자리를 다투면 최신 자료가 앞선다.
+        keyed.append((rank + STALE_RANK_SHIFT * stale, stale, rank, doc))
+    return [doc for *_, doc in sorted(keyed, key=lambda k: k[:3])]
 
 
 def search_candidates(vector: list[float]) -> list[Document]:
@@ -423,6 +440,7 @@ def filter_by_term(candidates: list[Document], target: Term, explicit: bool) -> 
     others: list[Term] = []
     displaced = False
     best_excluded = float("inf")
+    candidates = _demote_stale(candidates, target, explicit)
     for rank, doc in enumerate(candidates):
         term = doc_term(doc)
         if not _excluded(term, target, explicit):
