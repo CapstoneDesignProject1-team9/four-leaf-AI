@@ -17,6 +17,12 @@ _SEASONAL_ONLY = re.compile(r"(여름|하계|겨울|동계)\s*(?:계절|학기)"
 _SEASON_ORDER = ("1", "여름", "2", "겨울")  # 한 학년도 안의 순서
 _ALIASES = {"하계": "여름", "동계": "겨울"}
 _YEAR_ONLY = re.compile(_YEAR)
+# 학번은 시기가 아니라 입학 기수다("2023학번 이상 필독"). 학기를 읽기 전에 지운다.
+_COHORT = re.compile(r"(?<!\d)20\d{2}\s*(?:~\s*20\d{2}\s*)?학번")
+# 졸업 기수 공지("26년 2월 예정자", "2027.2월 졸업예정자"): 2월 졸업은 전년도 2학기, 8월 졸업은 그해 1학기.
+# 입학년도별 교육과정·졸업요건("◆2023학년도 기준◆")은 그 학번에 계속 적용되므로 시기 무관으로 본다.
+_STANDARD = re.compile(r"(?=.*(?:교육과정|졸업요건|졸업기준))(?=.*(?:기준|적용))")
+_GRADUATION = re.compile(r"(?<!\d)(?:20)?(\d{2})\s*[년.]\s*([28])\s*월\s*(?:졸업\s*)?예정자")
 _RELATIVE = {
     0: re.compile(r"이번\s*학기|금\s*학기|현재\s*학기"),
     1: re.compile(r"다음\s*학기"),
@@ -61,16 +67,29 @@ def current_term(today: date | None = None) -> Term:
 
 def parse_title(text: str) -> Term | None:
     """공지 제목·강의계획서 개설 학기에서 학기를 읽는다. 연도가 없으면 None(시기 무관)."""
+    text = _COHORT.sub("", text)
     if m := _FULL.search(text) or _FULL_SEASONAL.search(text):
         return Term(int(m.group(1)), _season(m.group(2)))
+    if _STANDARD.match(text):
+        return None
+    if term := _graduation(text):
+        return term
     if m := _YEAR_ONLY.search(text):
         return Term(int(m.group(1)))
+    return None
+
+
+def _graduation(text: str) -> Term | None:
+    if m := _GRADUATION.search(text):
+        year = 2000 + int(m.group(1))
+        return Term(year - 1, "2") if m.group(2) == "2" else Term(year, "1")
     return None
 
 
 def parse_question(text: str, today: date | None = None) -> Term | None:
     """질문이 특정 학기를 가리키면 그 학기, 아니면 None."""
     now = current_term(today)
+    text = _COHORT.sub("", text)
     if m := _FULL.search(text) or _FULL_SEASONAL.search(text):
         return Term(int(m.group(1)), _season(m.group(2)))
     for offset, pattern in _RELATIVE.items():
@@ -78,6 +97,8 @@ def parse_question(text: str, today: date | None = None) -> Term | None:
             return now.shift(offset)
     if m := _SEASON_ONLY.search(text) or _SEASONAL_ONLY.search(text):
         return Term(now.year, _season(m.group(1)))
+    if term := _graduation(text):
+        return term
     if m := _YEAR_ONLY.search(text):
         return Term(int(m.group(1)))
     return None

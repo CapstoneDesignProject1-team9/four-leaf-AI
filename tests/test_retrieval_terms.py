@@ -34,10 +34,24 @@ def test_no_note_when_nothing_displaced_or_explicit():
     assert explicit.note is None and explicit.documents
 
 
-def test_year_only_docs_filtered_only_when_year_explicit():
-    docs = [_notice("2024학년도 교육과정 안내")]
-    assert filter_by_term(docs, NOW, explicit=False).documents
-    assert not filter_by_term(docs, Term(2025), explicit=True).documents
+def test_old_year_only_docs_are_demoted_not_dropped():
+    def doc(title: str, url: str) -> Document:
+        return Document(page_content="", metadata={"title": title, "url": url, "distance": 0.0})
+
+    old = doc("2024학년도 컴퓨터학부 발전기금 장학생 선발", "old")
+    fresh = [doc(f"발전기금 안내 {i}", str(i)) for i in range(5)]
+    assert filter_by_term([old], NOW, explicit=False).documents == [old]
+    top = filter_by_term([old, *fresh], NOW, explicit=False).documents
+    assert top.index(old) == 3
+    assert not filter_by_term([old], Term(2025), explicit=True).documents
+
+
+def test_cohort_standards_and_student_ids_stay_timeless():
+    for title in (
+        "[교육과정] 글로벌SW융합전공◆2023학년도 기준◆",
+        "[2023학번이상 필독] 플솝 졸업요건 TOPCIT",
+    ):
+        assert filter_by_term([_notice(title)], NOW, explicit=False).documents
 
 
 def test_unrelated_target_semester_docs_do_not_count():
