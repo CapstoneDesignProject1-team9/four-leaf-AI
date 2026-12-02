@@ -53,7 +53,9 @@ OCR_OVERRIDE_DIR = Path(__file__).resolve().parents[1] / "ocr_overrides"
 
 
 def ocr_source(post_id: str, ocr_text: object) -> tuple[object, str]:
-    override = OCR_OVERRIDE_DIR / f"{post_id}.md"
+    # post_id가 게시글 번호이거나 공지 URL(…wr_id=번호)인 크롤 결과를 모두 받는다.
+    wr_id = re.search(r"wr_id=(\d+)", post_id)
+    override = OCR_OVERRIDE_DIR / f"{wr_id.group(1) if wr_id else post_id}.md"
     if override.is_file():
         return override.read_text(encoding="utf-8"), "manual"
     return ocr_text, "ocr"
