@@ -48,6 +48,19 @@ def digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# 이미지 OCR이 깨진 핵심 공지(졸업요건 등)는 사람이 이미지를 보고 옮긴 텍스트로 대체한다.
+OCR_OVERRIDE_DIR = Path(__file__).resolve().parents[1] / "ocr_overrides"
+
+
+def ocr_source(post_id: str, ocr_text: object) -> tuple[object, str]:
+    # post_id가 게시글 번호이거나 공지 URL(…wr_id=번호)인 크롤 결과를 모두 받는다.
+    wr_id = re.search(r"wr_id=(\d+)", post_id)
+    override = OCR_OVERRIDE_DIR / f"{wr_id.group(1) if wr_id else post_id}.md"
+    if override.is_file():
+        return override.read_text(encoding="utf-8"), "manual"
+    return ocr_text, "ocr"
+
+
 def prepare(path: Path) -> tuple[list[dict], dict]:
     posts: dict[str, dict] = {}
     duplicates = 0
@@ -81,7 +94,7 @@ def prepare(path: Path) -> tuple[list[dict], dict]:
             dates.append(date)
         sources = [
             ("body", "body", item.get("content"), "html", None),
-            ("image_ocr", "image_ocr", item.get("ocr_text"), "ocr", None),
+            ("image_ocr", "image_ocr", *ocr_source(post_id, item.get("ocr_text")), None),
         ]
         attachment_keys = Counter()
         for index, attachment in enumerate(item.get("attachments", []), 1):
