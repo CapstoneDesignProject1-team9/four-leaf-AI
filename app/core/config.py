@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     # VLLM_BASE_URL에는 /v1을 붙이지 않습니다. (예: http://localhost:8001, http://vllm:8000)
     VLLM_BASE_URL: str = "http://localhost:8001"
     VLLM_BASE_MODEL: str = "meta-llama/Llama-3.1-8B-Instruct"
-    VLLM_LORA_ADAPTERS: str = '{"student-lora":"student-lora","professor-lora":"professor-lora"}'
+    # Modal(modal_app.py)은 student-lora만 서빙한다. 교수자 기능은 Claude를 쓴다.
+    VLLM_LORA_ADAPTERS: str = '{"student-lora":"student-lora"}'
     # 요청에 model_name이 없을 때 쓸 모델. 비우면 VLLM_BASE_MODEL(RAG만), "student-lora"면 LoRA+RAG.
     VLLM_DEFAULT_MODEL: str = ""
     VLLM_API_KEY: str = "EMPTY"
