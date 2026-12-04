@@ -410,6 +410,52 @@ def clarify(retrieval: Retrieval) -> tuple[str, list[str]] | None:
     return None
 
 
+# 졸업요건·교육과정은 전공과 입학년도(학번)마다 기준표가 달라서, 둘 중 하나라도 없으면
+# 모델이 여러 표 중 하나를 고르지 못하고 "찾지 못했어요"로 답한다. 그래서 먼저 되묻는다.
+_REQUIREMENT_TOPIC = re.compile(
+    r"졸업\s*(?:요건|기준|학점|조건|자격)|필수\s*(?:전공|과목)|전공\s*필수|교육\s*과정|이수\s*(?:학점|기준|요건)"
+)
+# 날짜·서류를 묻는 졸업 관련 질문("졸업요건확인서 언제 제출해?")은 전공·학번과 무관하다.
+_PROCEDURE = re.compile(r"제출|신청|일정|기간|언제|서류|확인서|마감")
+PROGRAM_OPTIONS = [
+    "심컴(심화컴퓨터공학)",
+    "글솝(글로벌소프트웨어융합)",
+    "인컴(인공지능컴퓨팅)",
+    "플솝(플랫폼소프트웨어)",
+]
+# 공지에 나오는 전공 이름·줄임말. 복수·부전공, 공학인증(ABEEK) 기준도 전공을 밝힌 것으로 본다.
+_PROGRAM = re.compile(
+    r"심컴|심화\s*컴퓨|글솝|글로벌\s*소프트웨어|인컴|인공지능\s*컴퓨팅|플솝|플랫폼\s*소프트웨어"
+    r"|첨단\s*컴퓨팅|복수\s*전공|부전공|ABEEK|공학\s*인증"
+)
+_COHORT_MENTION = re.compile(r"(?<!\d)(?:20)?\d{2}\s*학번|입학")
+COHORT_YEARS = 4  # 선택지로 보여줄 최근 입학년도 수. 그 이전은 'N학번 이전' 하나로 묶는다.
+
+
+def clarify_question(question: str, today: date | None = None) -> tuple[str, list[str]] | None:
+    """졸업요건·교육과정 질문에 전공이나 학번이 없으면 (되묻는 말, 선택지)를 돌려준다."""
+    if not _REQUIREMENT_TOPIC.search(question) or _PROCEDURE.search(question):
+        return None
+    if not _PROGRAM.search(question):
+        return (
+            "졸업요건과 교육과정은 전공마다 달라요. 어느 전공 기준으로 알려드릴까요?",
+            PROGRAM_OPTIONS,
+        )
+    if not _COHORT_MENTION.search(question):
+        year = current_term(today).year
+        options = [f"{year - i}학번" for i in range(COHORT_YEARS)]
+        return (
+            "졸업요건은 입학년도(학번)마다 달라요. 몇 학번 기준으로 알려드릴까요?",
+            [*options, f"{year - COHORT_YEARS}학번 이전"],
+        )
+    return None
+
+
+def is_clarify_reply(message: str) -> bool:
+    """전공·학번을 되물은 데 대한 답(버튼 선택이나 '23학번' 같은 입력)인지."""
+    return bool(_PROGRAM.search(message) or _COHORT_MENTION.search(message))
+
+
 def source_key(doc: Document) -> str:
     """자료 하나를 가리키는 키. 강의계획서는 URL이 모두 같아 강좌번호로 구분한다."""
     md = doc.metadata

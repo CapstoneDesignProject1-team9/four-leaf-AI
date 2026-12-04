@@ -4,7 +4,14 @@ import time
 
 from fastapi import APIRouter, HTTPException
 
-from app.chains.rag_chain import build_rag_chain, clarify, resolve_model_name, retrieve
+from app.chains.rag_chain import (
+    build_rag_chain,
+    clarify,
+    clarify_question,
+    is_clarify_reply,
+    resolve_model_name,
+    retrieve,
+)
 from app.chains.semester import parse_question
 from app.core.config import settings
 from app.models.schemas import ChatRequest, ChatResponse, SourceDocument
@@ -21,16 +28,20 @@ router = APIRouter()
 COLD_START_DETAIL = "AI 모델을 준비하고 있어요. 1~2분 후 다시 질문해 주세요."
 # 되묻는 답변을 chat_logs에 표시하는 model_name. 다음 턴에서 직전 질문과 합칠 때 쓴다.
 CLARIFY_MODEL = "clarify"
-# 되물음에 대한 답으로 볼 표현: 학기(parse_question)·강좌번호·N분반·교수
+# 되물음에 대한 답으로 볼 표현: 학기(parse_question)·강좌번호·N분반·교수, 전공·학번(is_clarify_reply)
 _SECTION_REPLY = re.compile(r"[A-Z]{4}\d{4}-\d{3}|\d+\s*분반|교수")
 
 
 def _with_previous_question(request: ChatRequest) -> str:
-    """직전 턴에 학기·분반을 되물었고 이번 메시지가 그 답이면 직전 질문과 합친다."""
+    """직전 턴에 학기·분반·전공·학번을 되물었고 이번 메시지가 그 답이면 직전 질문과 합친다."""
     message = request.message.strip()
     if not request.session_id:
         return message
-    if parse_question(message) is None and not _SECTION_REPLY.search(message):
+    if (
+        parse_question(message) is None
+        and not _SECTION_REPLY.search(message)
+        and not is_clarify_reply(message)
+    ):
         return message
     try:
         previous = pending_clarification(request.session_id)
@@ -70,6 +81,9 @@ def chat(request: ChatRequest):
 
     deadline = time.monotonic() + settings.VLLM_COLD_START_WAIT_S
     try:
+        # 전공·학번이 빠진 졸업요건 질문은 검색 전에 되묻는다.
+        if asked_back := clarify_question(question):
+            return _clarification(request, log_id, *asked_back)
         chain = build_rag_chain(request.model_name)
         retrieval = retrieve(question)
         if asked_back := clarify(retrieval):
@@ -128,7 +142,7 @@ def chat(request: ChatRequest):
 def _clarification(
     request: ChatRequest, log_id: int | None, answer: str, options: list[str]
 ) -> ChatResponse:
-    """학기·분반이 애매하면 LLM을 부르지 않고 선택지와 함께 되묻는다."""
+    """학기·분반·전공·학번이 애매하면 LLM을 부르지 않고 선택지와 함께 되묻는다."""
     if log_id is not None:
         try:
             complete_chat_log(log_id, answer=answer, model_name=CLARIFY_MODEL, sources=[])
