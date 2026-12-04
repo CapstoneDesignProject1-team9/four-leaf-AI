@@ -451,6 +451,11 @@ def clarify_question(question: str, today: date | None = None) -> tuple[str, lis
     return None
 
 
+def is_requirement_question(question: str) -> bool:
+    """학번·전공별 기준표를 읽어야 하는 졸업요건·교육과정 질문인지."""
+    return bool(_REQUIREMENT_TOPIC.search(question))
+
+
 def is_clarify_reply(message: str) -> bool:
     """전공·학번을 되물은 데 대한 답(버튼 선택이나 '23학번' 같은 입력)인지."""
     return bool(_PROGRAM.search(message) or _COHORT_MENTION.search(message))
@@ -573,6 +578,14 @@ class NoticeRagChain:
         if retrieval.note:
             answer = f"{retrieval.note}\n\n{answer}"
         return {"result": answer, "source_documents": retrieval.documents}
+
+
+# 학습 데이터(train/build_rag_sft.py)의 거절 답변. LoRA가 이 문장으로 답했는지 확인할 때 쓴다.
+REFUSAL_MARKER = "자료에서는 해당 내용을 찾지 못했어요"
+
+
+def is_refusal(answer: str) -> bool:
+    return REFUSAL_MARKER in answer
 
 
 def _served_model_names() -> set[str]:

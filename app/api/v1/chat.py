@@ -9,6 +9,8 @@ from app.chains.rag_chain import (
     clarify,
     clarify_question,
     is_clarify_reply,
+    is_refusal,
+    is_requirement_question,
     resolve_model_name,
     retrieve,
 )
@@ -100,6 +102,8 @@ def chat(request: ChatRequest):
                     raise
                 logger.info("LLM 서버가 켜지는 중이라 다시 시도합니다.")
                 time.sleep(settings.VLLM_COLD_START_RETRY_INTERVAL_S)
+        model_used = resolve_model_name(request.model_name)
+        result, model_used = _retry_refusal_with_base(question, retrieval, result, model_used)
     except Exception as e:
         cold = _is_cold_start(e)
         if cold:
@@ -130,13 +134,36 @@ def chat(request: ChatRequest):
             complete_chat_log(
                 log_id,
                 answer=answer,
-                model_name=resolve_model_name(request.model_name),
+                model_name=model_used,
                 sources=[s.source for s in sources],
             )
         except Exception:
             logger.exception("답변 기록 저장 실패")
 
     return ChatResponse(answer=answer, sources=sources, session_id=request.session_id)
+
+
+def _retry_refusal_with_base(question, retrieval, result, model_used):
+    """LoRA가 관련 공지를 받고도 거절하면 같은 자료로 기반 모델에게 한 번 더 답을 받는다.
+
+    RAFT LoRA는 졸업요건처럼 학번·전공별 표가 여러 개면 표현이 조금만 달라도
+    "찾지 못했어요"로 답한다. 다른 질문에서는 기반 모델이 추측을 덧붙이므로 이 경우에만 쓴다.
+    """
+    base = settings.VLLM_BASE_MODEL
+    if (
+        model_used == base
+        or not retrieval.documents
+        or not is_requirement_question(question)
+        or not is_refusal(result["result"])
+    ):
+        return result, model_used
+    try:
+        retry = build_rag_chain(base).invoke({"query": question, "model_name": base}, retrieval)
+    except Exception:
+        logger.exception("기반 모델 재시도 실패 — LoRA 답변을 그대로 씁니다.")
+        return result, model_used
+    logger.info("LoRA가 거절해 기반 모델 답변으로 대신합니다.")
+    return retry, base
 
 
 def _clarification(
