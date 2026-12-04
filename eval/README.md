@@ -43,6 +43,18 @@ EVAL_DATASET_PATH=eval/my_run.json python eval/evaluate.py
 
 Claude(`ANTHROPIC_API_KEY`, 모델은 `ANTHROPIC_MODEL`)가 항목별로 채점하고, RAGAS는 검색 문맥이 저장된 RAG 조건에만 계산합니다. 응답이 비어 있거나 `[ERROR]`로 시작하면 제외합니다.
 
+## 실험 기록과 결과 페이지
+
+`evaluate.py`는 CSV를 매번 덮어쓰지만, 학생용 평가가 끝나면 조건별 핵심 지표(종합·정확성·근거성·환각률·ROUGE-L 등)를 `eval/runs/<날짜>_<이름>.json`에 한 건씩 따로 남깁니다. 실행 이름은 `EVAL_RUN_NAME`, 메모는 `EVAL_RUN_NOTE`로 정합니다.
+
+```bash
+EVAL_RUN_NAME="RAFT 10% e3" EVAL_DATASET_PATH=eval/my_run.json python eval/evaluate.py
+# 지난 결과를 기록으로 남길 때
+python eval/tracking.py record --summary eval/student_condition_summary.csv --name "v3 60문항" --date 2026-11-07
+# 프런트엔드 /results 페이지 데이터 갱신 (사람 평가·가설 검정·실행 기록을 JSON 하나로)
+python eval/tracking.py export --out ../four-leaf-frontend/src/data/results.json
+```
+
 ## 자동 생성되는 CSV
 
 | 파일 | 내용 |
