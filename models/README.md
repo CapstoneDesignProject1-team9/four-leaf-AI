@@ -1,12 +1,10 @@
-# 평가용 LoRA 어댑터
+# LoRA 어댑터
 
-두 PEFT 어댑터의 실제 파일 위치입니다. vLLM Compose 설정은 이 디렉터리들을 각각 컨테이너의 `/models/student-lora`와 `/models/professor-lora`에 읽기 전용으로 마운트합니다.
+GPU 머신에서 로컬 vLLM(`four-leaf-infra`의 `docker-compose.dev.yml --profile gpu`)을 띄울 때 마운트하는 어댑터 위치입니다. 운영 서비스는 Modal Volume `four-leaf-adapters`에 올린 어댑터를 쓰므로 이 폴더가 필요 없습니다.
 
 ```text
-models/student-lora/adapter_student_llama/
-models/professor-lora/adapter_professor_llama/
+models/student-lora/adapter_student_llama/      # RAFT 학생용 LoRA (서비스에서 사용)
+models/professor-lora/adapter_professor_llama/  # 초기 교수자 LoRA 실험 (현재 미사용)
 ```
 
-각 adapter 폴더에 `adapter_config.json`과 `adapter_model.safetensors`가 있습니다. 현재 두 설정은 모두 `meta-llama/Llama-3.1-8B-Instruct`, rank 16, PEFT LoRA입니다. Compose의 base model은 이 ID와 일치해야 하며 `VLLM_MAX_LORA_RANK`는 16 이상이어야 합니다.
-
-vLLM은 경로를 각각 API 모델명 `student-lora`, `professor-lora`로 등록합니다. 생성기는 이 이름을 사용해 다섯 학생용 평가 조건을 요청합니다. 가중치 파일은 크기가 커서 Git 추적 대상에서 제외됩니다.
+각 폴더에는 PEFT 형식의 `adapter_config.json`과 `adapter_model.safetensors`가 있어야 합니다. base model은 `meta-llama/Llama-3.1-8B-Instruct`, rank는 16입니다. vLLM의 `--max-lora-rank`는 rank 이상이어야 합니다. 가중치는 용량이 커서 Git에 올리지 않습니다.
