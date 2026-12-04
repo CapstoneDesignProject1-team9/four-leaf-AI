@@ -734,6 +734,17 @@ async def main() -> None:
         summary.to_csv(
             EVAL_DIR / f"{prefix}condition_summary.csv", index=False, encoding="utf-8-sig"
         )
+        if dataset_name == "student":
+            # CSV는 매번 덮어쓰므로 조건별 핵심 지표를 실행 기록(eval/runs/)으로 따로 남긴다.
+            from tracking import record_run
+
+            run = record_run(
+                EVAL_DIR / f"{prefix}condition_summary.csv",
+                os.getenv("EVAL_RUN_NAME", DATASET_PATH.stem),
+                note=os.getenv("EVAL_RUN_NOTE", ""),
+                judge_model=os.getenv("ANTHROPIC_MODEL", "claude-3-5-sonnet-20241022"),
+            )
+            logger.info("Saved run record: %s", run)
     if not tests.empty:
         tests.to_csv(EVAL_DIR / f"{prefix}hypothesis_tests.csv", index=False, encoding="utf-8-sig")
     else:

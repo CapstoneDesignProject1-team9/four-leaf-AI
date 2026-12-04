@@ -1,0 +1,52 @@
+{
+  "id": "20261103_v2-30문항",
+  "name": "v2 30문항",
+  "created_at": "2026-11-03",
+  "git_commit": "36700d6",
+  "summary_file": "student_condition_summary.csv",
+  "n_items": 30,
+  "judge_model": "claude-sonnet-5-5",
+  "note": "초기 평가셋(30문항), Professor LoRA 조건 포함",
+  "conditions": {
+    "Base Model": {
+      "Overall Score": 1.3333,
+      "Accuracy": 1.4,
+      "Completeness": 1.1667,
+      "Groundedness": 1.3667,
+      "Usefulness": 1.3667,
+      "ROUGE-L": 0.2336,
+      "Generation Latency (s)": 5.9323,
+      "Hallucination Rate": 0.8667
+    },
+    "Base Model + Professor LoRA": {
+      "Overall Score": 1.0,
+      "Accuracy": 1.0,
+      "Completeness": 1.0,
+      "Groundedness": 1.0,
+      "Usefulness": 1.0,
+      "ROUGE-L": 0.1889,
+      "Generation Latency (s)": 26.2436,
+      "Hallucination Rate": 1.0
+    },
+    "Base Model + RAG": {
+      "Overall Score": 2.4667,
+      "Accuracy": 2.9333,
+      "Completeness": 2.2,
+      "Groundedness": 3.1667,
+      "Usefulness": 2.4333,
+      "ROUGE-L": 0.3245,
+      "Generation Latency (s)": 47.2778,
+      "Hallucination Rate": 0.3667
+    },
+    "Base Model + Student LoRA": {
+      "Overall Score": 1.1333,
+      "Accuracy": 1.2,
+      "Completeness": 1.0333,
+      "Groundedness": 1.2,
+      "Usefulness": 1.1333,
+      "ROUGE-L": 0.2189,
+      "Generation Latency (s)": 9.216,
+      "Hallucination Rate": 0.9667
+    }
+  }
+}
