@@ -180,6 +180,8 @@ HWP_CONTROL_TEXT = {
 
 @dataclass(slots=True)
 class ListPost:
+    """공지 목록 한 줄(제목, URL, 게시글 번호, 게시일)."""
+
     title: str
     url: str
     post_id: str
@@ -215,6 +217,7 @@ Mode = Literal["full", "resume", "update"]
 
 
 def parse_args() -> argparse.Namespace:
+    """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description="경북대학교 컴퓨터학부 공지사항 수집기")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -247,6 +250,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def configure_tesseract() -> bool:
+    """Tesseract 실행 파일을 찾아 pytesseract에 등록한다.
+
+    ``TESSERACT_CMD`` 환경 변수, PATH, Windows 기본 설치 경로 순서로 찾는다.
+
+    Returns:
+        찾았으면 True(이미지 OCR 사용).
+    """
     env_path = os.getenv("TESSERACT_CMD")
     auto_path = shutil.which("tesseract")
     windows_default = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
@@ -265,6 +275,7 @@ def configure_tesseract() -> bool:
 
 
 def make_session() -> requests.Session:
+    """연결·읽기 오류와 5xx·429에 재시도하는 requests 세션을 만든다."""
     retry = Retry(
         total=3,
         connect=3,
@@ -284,6 +295,19 @@ def make_session() -> requests.Session:
 
 
 def get(session: requests.Session, url: str, **kwargs) -> requests.Response:
+    """기본 타임아웃과 SSL 설정으로 GET 요청을 보낸다.
+
+    Args:
+        session: 세션.
+        url: 요청 URL.
+        **kwargs: ``session.get``에 넘길 인자.
+
+    Returns:
+        응답.
+
+    Raises:
+        requests.HTTPError: 응답 코드가 4xx·5xx일 때.
+    """
     response = session.get(
         url,
         timeout=kwargs.pop("timeout", REQUEST_TIMEOUT),
@@ -300,6 +324,7 @@ def get(session: requests.Session, url: str, **kwargs) -> requests.Response:
 
 
 def normalize_url(url: str) -> str:
+    """중복 판정용으로 ``page`` 쿼리를 빼고 나머지 쿼리를 정렬한 URL을 만든다."""
     parsed = urlparse(url)
     query = parse_qs(parsed.query, keep_blank_values=True)
     query.pop("page", None)
@@ -326,6 +351,14 @@ def normalize_attachment_url(url: str) -> str:
 
 
 def extract_post_id(url: str) -> str:
+    """공지 URL에서 게시글 번호(wr_id·no·idx)를 뽑는다.
+
+    Args:
+        url: 공지 URL.
+
+    Returns:
+        게시글 번호. 없으면 정규화한 URL의 SHA-1 앞 16자.
+    """
     query = parse_qs(urlparse(url).query)
     for key in ("wr_id", "no", "idx"):
         value = query.get(key)
@@ -335,6 +368,14 @@ def extract_post_id(url: str) -> str:
 
 
 def parse_date(text: str | None) -> datetime | None:
+    """문자열에서 ``YYYY-MM-DD``·``YY.MM.DD`` 같은 날짜를 찾는다.
+
+    Args:
+        text: 날짜가 들어 있을 수 있는 문자열.
+
+    Returns:
+        날짜. 없으면 None.
+    """
     text = text or ""
     for regex in (DATE_RE, DATE_COMPACT_RE):
         match = regex.search(text)
@@ -348,6 +389,7 @@ def parse_date(text: str | None) -> datetime | None:
 
 
 def _stable_attachment_ref(attachment: dict) -> dict:
+    """변경 판정용 첨부 정보(원래 이름과 정규화한 URL)만 남긴다."""
     return {
         "name": str(attachment.get("source_name") or attachment.get("name") or ""),
         "url": normalize_attachment_url(str(attachment.get("url") or "")),
@@ -378,6 +420,14 @@ def calculate_source_hash(
 
 
 def source_hash_from_item(item: dict) -> str:
+    """저장한 공지의 원본 해시를 다시 계산한다. 공지가 수정됐는지 비교하는 데 쓴다.
+
+    Args:
+        item: 저장한 공지 레코드.
+
+    Returns:
+        16진수 해시.
+    """
     return calculate_source_hash(
         title=str(item.get("title", "")),
         date=str(item.get("date", "")),
@@ -419,6 +469,11 @@ def calculate_content_hash(item: dict) -> str:
 
 
 def load_existing() -> tuple[list[dict], dict[str, dict]]:
+    """이미 저장한 공지를 읽는다.
+
+    Returns:
+        (공지 목록, post_id → 공지). 파일이 없으면 둘 다 비어 있다.
+    """
     if not OUTPUT.exists():
         return [], {}
 
@@ -455,6 +510,7 @@ def load_existing() -> tuple[list[dict], dict[str, dict]]:
 
 
 def reset_full_output() -> None:
+    """전체 재수집 전에 기존 JSONL과 첨부파일 폴더를 지운다."""
     print(f"[FULL 초기화] JSONL: {OUTPUT}")
     print(f"[FULL 초기화] 첨부파일: {ATTACHMENT_DIR}")
 
@@ -478,6 +534,12 @@ def reset_full_output() -> None:
 
 
 def append_jsonl_item(item: dict, output: Path = OUTPUT) -> None:
+    """공지 하나를 JSONL 끝에 덧붙이고 디스크에 바로 쓴다.
+
+    Args:
+        item: 공지 레코드.
+        output: 출력 JSONL.
+    """
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -486,6 +548,12 @@ def append_jsonl_item(item: dict, output: Path = OUTPUT) -> None:
 
 
 def atomic_write_jsonl(items: Iterable[dict], output: Path = OUTPUT) -> None:
+    """공지 전체를 임시 파일에 쓴 뒤 바꿔치기해 저장한다.
+
+    Args:
+        items: 공지 레코드.
+        output: 출력 JSONL.
+    """
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_suffix(output.suffix + ".tmp")
     with temp.open("w", encoding="utf-8", newline="\n") as file:
@@ -497,6 +565,12 @@ def atomic_write_jsonl(items: Iterable[dict], output: Path = OUTPUT) -> None:
 
 
 def replace_item_and_save(items: list[dict], new_item: dict) -> None:
+    """같은 post_id의 공지를 새 레코드로 바꾸고(없으면 추가) 파일 전체를 다시 쓴다.
+
+    Args:
+        items: 저장한 공지 목록. 이 목록을 직접 고친다.
+        new_item: 새 공지 레코드.
+    """
     for index, saved in enumerate(items):
         if saved.get("post_id") == new_item.get("post_id"):
             items[index] = new_item
@@ -512,6 +586,14 @@ def replace_item_and_save(items: list[dict], new_item: dict) -> None:
 
 
 def list_date(anchor) -> datetime | None:
+    """공지 목록의 한 줄에서 게시일을 읽는다.
+
+    Args:
+        anchor: 제목 링크 요소.
+
+    Returns:
+        게시일. 없으면 None.
+    """
     row = anchor.find_parent("tr")
     if row is None:
         return None
@@ -532,6 +614,14 @@ def list_date(anchor) -> datetime | None:
 
 
 def detail_date(soup: BeautifulSoup) -> datetime | None:
+    """공지 본문 페이지에서 게시일을 읽는다.
+
+    Args:
+        soup: 본문 페이지.
+
+    Returns:
+        게시일. 없으면 None.
+    """
     for selector in (
         "#bo_v_info",
         ".bo_v_info",
@@ -548,6 +638,14 @@ def detail_date(soup: BeautifulSoup) -> datetime | None:
 
 
 def extract_content(soup: BeautifulSoup) -> str:
+    """공지 본문 텍스트를 뽑는다.
+
+    Args:
+        soup: 본문 페이지.
+
+    Returns:
+        본문. 본문 영역이 없으면 빈 문자열.
+    """
     element = (
         soup.select_one("#bo_v_con") or soup.select_one(".bo_v_con") or soup.select_one(".bo_v_atc")
     )
@@ -559,6 +657,15 @@ def extract_content(soup: BeautifulSoup) -> str:
 
 
 def collect_image_urls(soup: BeautifulSoup, page_url: str) -> list[str]:
+    """본문의 이미지 URL을 중복 없이 모은다.
+
+    Args:
+        soup: 본문 페이지.
+        page_url: 상대 경로를 풀 기준 URL.
+
+    Returns:
+        이미지 URL 목록.
+    """
     urls: list[str] = []
     seen: set[str] = set()
     for selector, attr in IMAGE_SELECTORS:
@@ -574,6 +681,15 @@ def collect_image_urls(soup: BeautifulSoup, page_url: str) -> list[str]:
 
 
 def collect_attachment_links(soup: BeautifulSoup, page_url: str) -> list[dict]:
+    """첨부파일 링크를 중복 없이 모은다.
+
+    Args:
+        soup: 본문 페이지.
+        page_url: 상대 경로를 풀 기준 URL.
+
+    Returns:
+        ``{"name", "url"}`` 목록.
+    """
     attachments: list[dict] = []
     seen: set[str] = set()
 
@@ -594,6 +710,15 @@ def collect_attachment_links(soup: BeautifulSoup, page_url: str) -> list[dict]:
 
 
 def parse_list_page(soup: BeautifulSoup, page_url: str) -> list[ListPost]:
+    """공지 목록 페이지에서 공지 줄을 읽는다.
+
+    Args:
+        soup: 목록 페이지.
+        page_url: 상대 경로를 풀 기준 URL.
+
+    Returns:
+        공지 목록(같은 게시글은 한 번만).
+    """
     posts: list[ListPost] = []
     seen_ids: set[str] = set()
 
@@ -663,11 +788,20 @@ def fetch_snapshot(
 
 
 def tesseract_available() -> bool:
+    """Tesseract 실행 파일이 있는지 확인한다."""
     command = getattr(pytesseract.pytesseract, "tesseract_cmd", "tesseract")
     return Path(command).is_file() or shutil.which(command) is not None
 
 
 def preprocess_image(image: Image.Image) -> Image.Image:
+    """OCR 정확도를 높이려고 흑백·자동 대비로 바꾸고 작은 이미지는 키운다.
+
+    Args:
+        image: 원본 이미지.
+
+    Returns:
+        전처리한 이미지.
+    """
     image = ImageOps.autocontrast(image.convert("L"))
     width, height = image.size
     if 0 < width < OCR_UPSCALE_WIDTH and height > 0:
@@ -676,6 +810,15 @@ def preprocess_image(image: Image.Image) -> Image.Image:
 
 
 def fetch_image_bytes(session: requests.Session, url: str) -> bytes | None:
+    """이미지를 내려받는다. HTML이 오면(로그인·오류 페이지) 버린다.
+
+    Args:
+        session: 세션.
+        url: 이미지 URL.
+
+    Returns:
+        이미지 바이트. 이미지가 아니면 None.
+    """
     response = get(session, url)
     content_type = response.headers.get("Content-Type", "").lower()
     if "image" in content_type:
@@ -695,6 +838,16 @@ def fetch_image_bytes(session: requests.Session, url: str) -> bytes | None:
 
 
 def run_ocr(session: requests.Session, url: str, ocr_enabled: bool) -> str:
+    """이미지를 내려받아 한국어·영어 OCR을 한다. 실패하면 빈 문자열.
+
+    Args:
+        session: 세션.
+        url: 이미지 URL.
+        ocr_enabled: OCR을 쓸지.
+
+    Returns:
+        OCR 텍스트.
+    """
     if not ocr_enabled:
         return ""
     try:
@@ -721,11 +874,30 @@ def run_ocr(session: requests.Session, url: str, ocr_enabled: bool) -> str:
 
 
 def safe_filename(name: str, fallback: str) -> str:
+    """파일 이름에 쓸 수 없는 문자를 ``_``로 바꾼다.
+
+    Args:
+        name: 원래 이름.
+        fallback: 남는 글자가 없을 때 쓸 이름.
+
+    Returns:
+        안전한 파일 이름.
+    """
     name = re.sub(r'[\\/:*?"<>|]', "_", name).strip(" .")
     return name or fallback
 
 
 def guess_extension(name: str, content_type: str, url: str) -> str:
+    """첨부파일 확장자를 이름, URL, Content-Type 순서로 추정한다.
+
+    Args:
+        name: 파일 이름.
+        content_type: 응답 Content-Type.
+        url: 첨부 URL.
+
+    Returns:
+        ``.pdf`` 같은 확장자. 모르면 ``.bin``.
+    """
     suffix = Path(name).suffix.lower()
     if suffix:
         return suffix
@@ -749,10 +921,21 @@ def guess_extension(name: str, content_type: str, url: str) -> str:
 
 
 def has_pdf_signature(data: bytes) -> bool:
+    """앞 1KB에 ``%PDF`` 표시가 있는지 확인한다."""
     return b"%PDF" in data[:1024]
 
 
 def describe_binary_signature(data: bytes) -> str:
+    """파일 앞부분으로 실제 형식(html, zip, ole 등)을 알아낸다.
+
+    PDF라는데 PDF가 아닐 때 경고 메시지에 쓴다.
+
+    Args:
+        data: 파일 바이트.
+
+    Returns:
+        형식 이름.
+    """
     head = data[:64].lstrip().lower()
     if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
         return "html"
@@ -770,6 +953,14 @@ def describe_binary_signature(data: bytes) -> str:
 
 
 def extract_pdf_text_with_pypdf(data: bytes) -> str:
+    """PDF 텍스트 레이어를 pypdf로 읽는다.
+
+    Args:
+        data: PDF 바이트.
+
+    Returns:
+        텍스트. pypdf가 없거나 실패하면 빈 문자열.
+    """
     if PdfReader is None:
         print("    [PDF] pypdf 미설치 - 텍스트 레이어 추출 건너뜀")
         return ""
@@ -792,6 +983,14 @@ def extract_pdf_text_with_pypdf(data: bytes) -> str:
 
 
 def extract_pdf_text_with_ocr(data: bytes) -> str:
+    """스캔한 PDF를 페이지 이미지로 바꿔 OCR한다(PyMuPDF + Tesseract).
+
+    Args:
+        data: PDF 바이트.
+
+    Returns:
+        텍스트. 도구가 없거나 실패하면 빈 문자열.
+    """
     if fitz is None:
         print("    [PDF OCR 불가] PyMuPDF 미설치: python -m pip install pymupdf")
         return ""
@@ -836,6 +1035,14 @@ def extract_pdf_text_with_ocr(data: bytes) -> str:
 
 
 def extract_pdf_text(data: bytes) -> tuple[str, str]:
+    """PDF 텍스트를 뽑는다. 텍스트 레이어가 짧으면 OCR을 해 보고 더 긴 쪽을 쓴다.
+
+    Args:
+        data: PDF 바이트.
+
+    Returns:
+        (텍스트, 방법). 방법은 ``pypdf``, ``ocr``, ``none``, ``invalid_pdf:<형식>``.
+    """
     if not has_pdf_signature(data):
         detected = describe_binary_signature(data)
         print(f"    [PDF 경고] 실제 PDF 시그니처 없음 (감지={detected})")
@@ -861,7 +1068,14 @@ def extract_pdf_text(data: bytes) -> tuple[str, str]:
 
 
 def extract_hwpx_text(data: bytes) -> tuple[str, str]:
-    """본문 XML을 숫자 순서로 읽고 표 안의 문단도 한 번씩 추출한다."""
+    """HWPX(zip 안의 XML)에서 본문 텍스트를 뽑는다.
+
+    Args:
+        data: HWPX 바이트.
+
+    Returns:
+        (텍스트, 방법). 실패하면 빈 텍스트와 실패 사유.
+    """
     try:
         with zipfile.ZipFile(BytesIO(data)) as archive:
             sections = []
@@ -901,7 +1115,17 @@ def extract_hwpx_text(data: bytes) -> tuple[str, str]:
 
 
 def extract_hwp_section_text(data: bytes) -> str:
-    """PARA_TEXT(67)를 읽고 8-WCHAR 제어 정보를 건너뛴다."""
+    """HWP 본문 섹션(압축을 푼 레코드)에서 문단 텍스트를 뽑는다.
+
+    Args:
+        data: 섹션 바이트.
+
+    Returns:
+        문단을 줄바꿈으로 이은 텍스트.
+
+    Raises:
+        ValueError: 레코드가 잘렸거나 길이가 맞지 않을 때.
+    """
     paragraphs: list[str] = []
     offset = 0
     view = memoryview(data)
@@ -948,7 +1172,14 @@ def extract_hwp_section_text(data: bytes) -> str:
 
 
 def extract_hwp_text(data: bytes) -> tuple[str, str]:
-    """FileHeader의 압축 플래그에 따라 HWP 5.x BodyText를 읽는다."""
+    """HWP 5.0 파일의 본문 텍스트를 뽑는다. 암호화·배포용 문서는 건너뛴다.
+
+    Args:
+        data: HWP 바이트.
+
+    Returns:
+        (텍스트, 방법). 실패하면 빈 텍스트와 실패 사유.
+    """
     if olefile is None:
         print("    [HWP] olefile 미설치: python -m pip install olefile")
         return "", "olefile_missing"
@@ -994,6 +1225,16 @@ def get_attachment_response(
     url: str,
     referer_url: str,
 ) -> requests.Response:
+    """첨부파일을 Referer를 붙여 내려받는다(게시판이 Referer를 확인한다).
+
+    Args:
+        session: 세션.
+        url: 첨부 URL.
+        referer_url: 공지 URL.
+
+    Returns:
+        응답.
+    """
     return get(
         session,
         url,
@@ -1006,6 +1247,7 @@ def get_attachment_response(
 
 
 def decode_text_bytes(data: bytes) -> str:
+    """UTF-8, CP949, EUC-KR 순서로 텍스트를 디코딩한다. 모두 실패하면 빈 문자열."""
     for encoding in ("utf-8-sig", "utf-8", "cp949", "euc-kr"):
         try:
             return data.decode(encoding).strip()
@@ -1015,6 +1257,14 @@ def decode_text_bytes(data: bytes) -> str:
 
 
 def content_disposition_filename(disposition: str) -> str:
+    """Content-Disposition 헤더에서 파일 이름을 읽는다.
+
+    Args:
+        disposition: 헤더 값.
+
+    Returns:
+        URL 디코딩한 파일 이름. 없으면 빈 문자열.
+    """
     match = re.search(
         r"filename\*?=(?:UTF-8''|\")?([^\";]+)",
         disposition,
@@ -1035,6 +1285,16 @@ def file_sha256(path: Path) -> str:
 
 
 def attachment_text_kind(suffix: str, content_type: str, is_pdf: bool) -> str:
+    """첨부파일에서 텍스트를 뽑을 방법을 정한다.
+
+    Args:
+        suffix: 확장자.
+        content_type: 응답 Content-Type.
+        is_pdf: PDF 표시가 있는지.
+
+    Returns:
+        ``pdf``, ``hwp``, ``hwpx``, ``text``, ``none`` 중 하나.
+    """
     if is_pdf:
         return "pdf"
     if suffix in {".hwp", ".hwpx"}:
@@ -1051,6 +1311,20 @@ def process_attachments(
     referer_url: str,
     previous_attachments: Iterable[dict] = (),
 ) -> list[dict]:
+    """첨부파일을 내려받아 저장하고 텍스트를 뽑는다.
+
+    이전에 받은 같은 첨부(이름·URL·해시가 같음)는 다시 받지 않고 이전 결과를 쓴다.
+
+    Args:
+        session: 세션.
+        attachments: 첨부 링크.
+        post_id: 게시글 번호(저장 폴더 이름).
+        referer_url: 공지 URL.
+        previous_attachments: 이전에 저장한 첨부 정보.
+
+    Returns:
+        첨부마다 로컬 경로, 해시, 추출 텍스트, 추출 방법을 담은 목록.
+    """
     processed: list[dict] = []
     method_kinds = {
         "pypdf": "pdf",
@@ -1223,6 +1497,7 @@ def materialize_item(
 
 
 def is_pdf_attachment(attachment: dict) -> bool:
+    """이름·경로·Content-Type으로 PDF 첨부인지 판단한다."""
     name = str(attachment.get("name", ""))
     local_path = str(attachment.get("local_path", ""))
     content_type = str(attachment.get("content_type", "")).lower()
@@ -1234,6 +1509,7 @@ def is_pdf_attachment(attachment: dict) -> bool:
 
 
 def repair_existing_pdf_text() -> None:
+    """저장된 공지 중 PDF 텍스트가 비었거나 잘못된 첨부를 다시 추출해 저장한다."""
     if not OUTPUT.exists():
         print(f"[PDF 복구] JSONL이 없습니다: {OUTPUT}")
         return
@@ -1310,6 +1586,7 @@ def repair_existing_pdf_text() -> None:
 
 
 def mode_name(mode: Mode) -> str:
+    """수집 모드의 한국어 이름."""
     return {
         "full": "전체 재수집",
         "resume": "전체 수집 이어받기",
@@ -1318,6 +1595,14 @@ def mode_name(mode: Mode) -> str:
 
 
 def parse_saved_date(item: dict | None) -> datetime | None:
+    """저장한 공지의 게시일을 읽는다.
+
+    Args:
+        item: 저장한 공지. None이어도 된다.
+
+    Returns:
+        게시일. 없거나 형식이 틀리면 None.
+    """
     if not item or not item.get("date"):
         return None
     try:
@@ -1327,6 +1612,15 @@ def parse_saved_date(item: dict | None) -> datetime | None:
 
 
 def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
+    """공지 목록을 페이지별로 돌며 새 공지·수정된 공지를 수집한다.
+
+    ``update`` 모드는 저장한 공지보다 오래된 페이지에 닿으면 멈춘다. 공지마다 본문, 이미지 OCR,
+    첨부파일 텍스트를 저장한다.
+
+    Args:
+        mode: ``full``(전체 재수집), ``resume``(이어받기), ``update``(새 공지만).
+        max_pages: 최대 페이지 수. 0이면 끝까지.
+    """
     session = make_session()
     ocr_enabled = configure_tesseract()
 

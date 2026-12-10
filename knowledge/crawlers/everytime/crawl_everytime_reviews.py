@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Collect Everytime lecture reviews that the signed-in user can view.
+"""로그인한 사용자가 볼 수 있는 에브리타임 강의평을 수집한다.
 
-Login is intentionally manual. The crawler stores only a Playwright browser
-profile on the local machine and never asks for an Everytime password.
+로그인은 사람이 직접 한다. 이 크롤러는 로컬 Playwright 브라우저 프로필만 저장하고 비밀번호를
+묻지 않는다. 접근 제한 안내가 뜨면 재시도하지 않고 멈춘다.
 """
 
 from __future__ import annotations
@@ -60,6 +60,8 @@ class ReviewUnavailableError(RuntimeError):
 
 @dataclass(frozen=True)
 class Review:
+    """강의평 한 건."""
+
     lecture_id: str
     review_id: str
     semester: str | None
@@ -74,15 +76,34 @@ class Review:
 
 
 def normalize_text(value: str | None) -> str:
+    """공백을 하나로 줄이고 앞뒤 공백을 지운다."""
     return re.sub(r"\s+", " ", value or "").strip()
 
 
 def content_hash(lecture_id: str, semester: str | None, content: str) -> str:
+    """중복 판정용 강의평 해시. 강의 ID, 학기, 정리한 본문으로 만든다.
+
+    Args:
+        lecture_id: 강의 ID.
+        semester: 수강 학기.
+        content: 본문.
+
+    Returns:
+        16진수 해시.
+    """
     canonical = "\n".join((lecture_id, semester or "", normalize_text(content)))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def extract_semester(text: str) -> str | None:
+    """문자열에서 수강 학기(예: ``24년 1학기``)를 찾는다.
+
+    Args:
+        text: 강의평 머리글.
+
+    Returns:
+        학기. 없으면 None.
+    """
     patterns = (
         r"(?:20)?\d{2}\s*년\s*[12]\s*학기",
         r"(?:20)?\d{2}\s*[-.]\s*[12]\s*학기?",
@@ -97,6 +118,14 @@ def extract_semester(text: str) -> str | None:
 
 
 def extract_rating(text: str) -> float | None:
+    """문자열에서 0~5 평점을 찾는다.
+
+    Args:
+        text: 강의평 머리글.
+
+    Returns:
+        평점. 없으면 None.
+    """
     patterns = (
         r"(?:별점|평점)\s*[:：]?\s*([0-5](?:\.\d+)?)",
         r"([0-5](?:\.\d+)?)\s*(?:점|/\s*5)",
@@ -111,6 +140,14 @@ def extract_rating(text: str) -> float | None:
 
 
 def load_seen_hashes(path: Path) -> set[str]:
+    """이미 저장한 강의평 해시를 읽는다. 깨진 줄은 경고하고 건너뛴다.
+
+    Args:
+        path: 강의평 JSONL.
+
+    Returns:
+        해시 집합.
+    """
     seen: set[str] = set()
     if not path.exists():
         return seen
@@ -130,6 +167,15 @@ def load_seen_hashes(path: Path) -> set[str]:
 
 
 def append_jsonl(path: Path, reviews: Iterable[Review]) -> int:
+    """강의평을 JSONL 끝에 덧붙인다.
+
+    Args:
+        path: 강의평 JSONL.
+        reviews: 저장할 강의평.
+
+    Returns:
+        저장한 수.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with path.open("a", encoding="utf-8", newline="\n") as handle:
@@ -141,6 +187,15 @@ def append_jsonl(path: Path, reviews: Iterable[Review]) -> int:
 
 
 def update_recommendations(path: Path, reviews: Iterable[Review]) -> int:
+    """이미 저장한 강의평의 추천 수를 새 값으로 바꾼다.
+
+    Args:
+        path: 강의평 JSONL.
+        reviews: 새로 읽은 강의평.
+
+    Returns:
+        바꾼 수.
+    """
     updates = {
         r.source_hash: r.recommendation_count for r in reviews if r.recommendation_count is not None
     }
@@ -169,6 +224,16 @@ def update_recommendations(path: Path, reviews: Iterable[Review]) -> int:
 
 
 def save_grouped_reviews(source: Path, by_course_path: Path, by_professor_path: Path) -> None:
+    """강의평을 과목별·교수별로 묶은 JSON 두 개를 만든다.
+
+    Args:
+        source: 강의평 JSONL.
+        by_course_path: 과목별 JSON.
+        by_professor_path: 교수별 JSON.
+
+    Raises:
+        RuntimeError: 세 경로 중 겹치는 것이 있을 때.
+    """
     paths = [path.resolve() for path in (source, by_course_path, by_professor_path)]
     if len(set(paths)) != 3:
         raise RuntimeError("원본 JSONL과 두 JSON 출력 경로는 모두 달라야 합니다.")
@@ -264,6 +329,7 @@ def save_grouped_reviews(source: Path, by_course_path: Path, by_professor_path: 
 
 
 def _first_text(container: Locator, selectors: tuple[str, ...]) -> str:
+    """선택자를 차례로 시도해 처음 보이는 요소의 글자를 돌려준다. 없으면 빈 문자열."""
     for selector in selectors:
         candidate = container.locator(selector)
         try:
@@ -277,6 +343,15 @@ def _first_text(container: Locator, selectors: tuple[str, ...]) -> str:
 
 
 def _rating_from_dom(container: Locator, fallback_text: str) -> float | None:
+    """별점 막대 너비(%)로 평점을 읽는다. 없으면 글자에서 찾는다.
+
+    Args:
+        container: 강의평 카드.
+        fallback_text: 머리글 글자.
+
+    Returns:
+        평점. 없으면 None.
+    """
     stars = container.locator(":scope > .article_header .rate .star > .on")
     if stars.count() == 1:
         width = stars.first.evaluate("(el) => el.style.width")
@@ -302,6 +377,14 @@ def _rating_from_dom(container: Locator, fallback_text: str) -> float | None:
 
 
 def extract_recommendations(container: Locator) -> int | None:
+    """강의평 카드의 추천 수를 읽는다.
+
+    Args:
+        container: 강의평 카드.
+
+    Returns:
+        추천 수. 표시가 없으면 None.
+    """
     info = container.locator(":scope > .article_header .title .info")
     if info.count() != 1:
         return None
@@ -323,6 +406,18 @@ def parse_review(
     course_name: str | None = None,
     professor: str | None = None,
 ) -> Review | None:
+    """강의평 카드 하나를 읽는다.
+
+    Args:
+        container: 강의평 카드.
+        lecture_id: 강의 ID.
+        source_url: 강의 페이지 URL.
+        course_name: 과목명.
+        professor: 교수.
+
+    Returns:
+        강의평. 본문이 없으면 None.
+    """
     full_text = normalize_text(container.inner_text(timeout=2_000))
     if not full_text:
         return None
@@ -353,6 +448,16 @@ def parse_review(
 
 def read_review_batch(containers: Locator, lecture: dict, source_url: str) -> list[Review | None]:
     # One browser round-trip for all cards, rather than many per field per card.
+    """보이는 강의평 카드를 브라우저 호출 한 번으로 모두 읽는다.
+
+    Args:
+        containers: 강의평 카드들.
+        lecture: 강의 정보(ID, 과목명, 교수).
+        source_url: 강의 페이지 URL.
+
+    Returns:
+        카드 순서대로 강의평. 본문이 없는 카드는 None.
+    """
     rows = containers.evaluate_all("""cards => cards.map(card => {
         const text = selector => card.querySelector(selector)?.innerText || '';
         const info = card.querySelector(':scope > .article_header .title .info');
@@ -405,6 +510,17 @@ def read_review_batch(containers: Locator, lecture: dict, source_url: str) -> li
 
 
 def find_review_containers(page: Page) -> Locator:
+    """후보 선택자 중 강의평 카드를 가장 많이 찾는 것을 고른다.
+
+    Args:
+        page: 강의 페이지.
+
+    Returns:
+        강의평 카드 Locator.
+
+    Raises:
+        RuntimeError: 어떤 선택자로도 카드를 찾지 못했을 때.
+    """
     best: Locator | None = None
     best_count = 0
     for selector in REVIEW_CONTAINER_SELECTORS:
@@ -421,6 +537,7 @@ def find_review_containers(page: Page) -> Locator:
 
 
 def looks_like_login_page(page: Page) -> bool:
+    """URL이나 화면 글자로 로그인 화면인지 판단한다."""
     if "/login" in page.url:
         return True
     body = normalize_text(page.locator("body").inner_text(timeout=3_000))
@@ -428,6 +545,15 @@ def looks_like_login_page(page: Page) -> bool:
 
 
 def wait_for_manual_login(page: Page, target_url: str) -> None:
+    """사람이 브라우저에서 로그인하고 Enter를 누를 때까지 기다린다.
+
+    Args:
+        page: 브라우저 페이지.
+        target_url: 로그인 뒤 갈 강의 페이지.
+
+    Raises:
+        RuntimeError: Enter 뒤에도 로그인 화면이면.
+    """
     print("\n브라우저에서 직접 로그인하세요. 비밀번호는 이 프로그램이 읽지 않습니다.")
     input(
         "로그인 후 화면이 뜰 때까지 기다린 뒤, 브라우저를 닫지 말고 이 터미널에서 Enter를 누르세요: "
@@ -440,6 +566,15 @@ def wait_for_manual_login(page: Page, target_url: str) -> None:
 def finish_login_navigation(page: Page, target_url: str) -> None:
     # Login may already be redirecting to this lecture. Waiting must come
     # before goto, otherwise two identical navigations can cancel each other.
+    """로그인 뒤 강의 페이지로 이동한다. 이미 이동 중이면 기다리기만 한다.
+
+    Args:
+        page: 브라우저 페이지.
+        target_url: 강의 페이지.
+
+    Raises:
+        RuntimeError: 강의 페이지에 닿지 못했을 때.
+    """
     try:
         page.wait_for_url(target_url, wait_until="domcontentloaded", timeout=5_000)
         return
@@ -462,6 +597,14 @@ def finish_login_navigation(page: Page, target_url: str) -> None:
 
 
 def check_response(response) -> None:
+    """페이지 응답을 확인한다.
+
+    Args:
+        response: Playwright 응답.
+
+    Raises:
+        RuntimeError: 응답이 없거나, 접근 제한(401·403·429)이거나, 그 밖의 오류 코드일 때.
+    """
     if response is None:
         raise RuntimeError("페이지 응답을 확인하지 못했습니다. 수집을 중단합니다.")
     if response.status in (401, 403, 429):
@@ -474,6 +617,15 @@ def check_response(response) -> None:
 
 
 def click_more_or_scroll(page: Page, previous_count: int) -> bool:
+    """'더보기'를 누르거나 스크롤해 강의평을 더 불러온다.
+
+    Args:
+        page: 강의 페이지.
+        previous_count: 이전 카드 수.
+
+    Returns:
+        새 카드가 나타났으면 True.
+    """
     containers = find_review_containers(page)
     before = containers.all_text_contents()
     for name in MORE_BUTTON_NAMES:
@@ -526,6 +678,22 @@ def click_more_or_scroll(page: Page, previous_count: int) -> bool:
 def crawl_one(
     page: Page, lecture: dict, args: argparse.Namespace, seen: set[str], output: Path
 ) -> int:
+    """강의 하나의 강의평을 끝까지 불러와 새 강의평만 저장한다.
+
+    Args:
+        page: 브라우저 페이지.
+        lecture: 강의 정보.
+        args: 명령줄 인자(최대 개수, 지연 시간 등).
+        seen: 이미 저장한 강의평 해시. 저장하면서 늘어난다.
+        output: 강의평 JSONL.
+
+    Returns:
+        새로 저장한 수.
+
+    Raises:
+        RuntimeError: 로그인이 풀렸거나 접근 제한이 감지됐을 때.
+        ReviewUnavailableError: 강의평을 볼 수 없는 강의일 때.
+    """
     lecture_id = lecture["lecture_id"]
     target_url = LECTURE_URL.format(lecture_id=lecture_id)
     check_response(page.goto(target_url, wait_until="domcontentloaded"))
@@ -617,6 +785,18 @@ def crawl_one(
 
 
 def crawl_and_record(page, lecture, args, seen, output):
+    """강의 하나를 수집하고 결과(성공·실패·개수)를 시도 기록 JSONL에 남긴다.
+
+    Args:
+        page: 브라우저 페이지.
+        lecture: 강의 정보.
+        args: 명령줄 인자.
+        seen: 이미 저장한 강의평 해시.
+        output: 강의평 JSONL.
+
+    Returns:
+        새로 저장한 수.
+    """
     lecture.pop("_scan_status", None)
     status_path = output.with_name(output.stem + "_attempts.jsonl")
     record = {
@@ -648,6 +828,17 @@ def crawl_and_record(page, lecture, args, seen, output):
 
 def select_pending_lectures(lectures, output, *, retry_failed=False, refresh=False):
     # Absence of raw data must never result in skipping a previous scan.
+    """시도 기록을 보고 아직 수집하지 않은 강의만 고른다.
+
+    Args:
+        lectures: 후보 강의.
+        output: 강의평 JSONL.
+        retry_failed: 실패한 강의도 다시 할지.
+        refresh: 기록을 무시하고 모두 다시 할지.
+
+    Returns:
+        (수집할 강의, 건너뛴 수).
+    """
     if refresh or not output.exists():
         return lectures, 0
     latest = {}
@@ -681,6 +872,20 @@ def select_pending_lectures(lectures, output, *, retry_failed=False, refresh=Fal
 
 
 def load_candidate_lectures(state, course_name=None, all_courses=False, professor=None):
+    """강의 검색 결과에서 과목(또는 전체)의 강의 ID를 모은다.
+
+    Args:
+        state: find_everytime_lectures.py 결과.
+        course_name: 과목명.
+        all_courses: 모든 과목을 쓸지.
+        professor: 이 교수 강의만 쓸지.
+
+    Returns:
+        강의 ID가 겹치지 않는 강의 목록.
+
+    Raises:
+        RuntimeError: 과목 묶음이 없거나 강의 ID 형식이 틀릴 때.
+    """
     groups = state.get("course_groups", {})
     if not all_courses and course_name not in groups:
         raise RuntimeError(f"'{course_name}' 과목 그룹을 찾지 못했습니다.")
@@ -712,6 +917,17 @@ def load_candidate_lectures(state, course_name=None, all_courses=False, professo
 
 
 def crawl(args: argparse.Namespace) -> int:
+    """인자에 맞게 강의를 골라 수집하고 과목별·교수별 JSON을 만든다.
+
+    Args:
+        args: 명령줄 인자.
+
+    Returns:
+        종료 코드.
+
+    Raises:
+        RuntimeError: 인자 조합이 잘못됐거나 수집할 강의가 없을 때.
+    """
     if args.all_courses and (not args.candidate_json or args.lecture_id):
         raise RuntimeError(
             "--all-courses는 --candidate-json과 함께 사용하고 개별 강의 ID는 지정하지 마세요."
@@ -800,6 +1016,17 @@ def crawl(args: argparse.Namespace) -> int:
 
 
 def positive_int(value: str) -> int:
+    """argparse용 1 이상 정수 변환기.
+
+    Args:
+        value: 인자 문자열.
+
+    Returns:
+        정수.
+
+    Raises:
+        argparse.ArgumentTypeError: 1보다 작을 때.
+    """
     parsed = int(value)
     if parsed < 1:
         raise argparse.ArgumentTypeError("1 이상의 정수여야 합니다.")
@@ -807,6 +1034,7 @@ def positive_int(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """명령줄 인자 파서를 만든다."""
     parser = argparse.ArgumentParser(description="에브리타임 강의평을 JSONL로 저장합니다.")
     parser.add_argument("lecture_id", nargs="?", help="강의 URL의 숫자 ID (예: 2216165)")
     parser.add_argument(
@@ -866,6 +1094,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    """지연 시간 인자를 확인하고 수집을 실행한다.
+
+    Returns:
+        종료 코드.
+    """
     args = build_parser().parse_args()
     if args.delay_min < 0 or args.delay_max < args.delay_min:
         print("오류: 지연 시간은 0 이상이고 max가 min 이상이어야 합니다.", file=sys.stderr)
