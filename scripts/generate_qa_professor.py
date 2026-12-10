@@ -1,3 +1,13 @@
+"""교수자 AI 어드바이저 학습용 합성 지시문 데이터를 만든다.
+
+공지·강의계획서·강의평 원본에서 출제 보조, 취약 개념 분석, 수업 준비 리포트 요청과 답을
+Claude(sonnet)로 만들고 Claude(haiku)로 검수한다. 지금 서비스의 어드바이저는 Claude를 직접
+쓰므로, 이 데이터는 교수자 LoRA 실험(평가 조건)에만 쓴다.
+
+실행 (프로젝트 루트):
+    python scripts/generate_qa_professor.py
+"""
+
 import asyncio
 import hashlib
 import json
@@ -72,24 +82,47 @@ attempted = {k: 0 for k in SOURCES.keys()}
 
 
 class QAPair(BaseModel):
+    """생성한 질문-답변 한 쌍."""
+
     instruction: str = Field(description="학생이 질문하는 프롬프트")
     output: str = Field(description="AI 튜터의 상세하고 친절한 답변")
 
 
 class QADataset(BaseModel):
+    """Claude가 한 번에 돌려주는 질문-답변 목록."""
+
     pairs: list[QAPair]
 
 
 class JudgeResult(BaseModel):
+    """검수 결과 한 건(통과 여부와 이유)."""
+
     is_pass: bool = Field(alias="pass", description="통과 여부 (true/false)")
     reason: str = Field(description="판단 이유 한 줄")
 
 
 class JudgeBatchResult(BaseModel):
+    """입력과 같은 순서의 검수 결과 목록."""
+
     results: list[JudgeResult]
 
 
 async def call_with_retry(chain, payload, max_retries=3):
+    """체인을 호출하고, API 과부하(429·529·503)면 기다렸다가 다시 시도한다.
+
+    크레딧이 떨어지면 진행 상황을 보존한 채 종료한다.
+
+    Args:
+        chain: LangChain 체인.
+        payload: 체인 입력.
+        max_retries: 최대 시도 횟수.
+
+    Returns:
+        체인 결과.
+
+    Raises:
+        RuntimeError: 재시도 횟수를 넘었을 때.
+    """
     for attempt in range(max_retries):
         try:
             return await chain.ainvoke(payload)
@@ -108,6 +141,16 @@ async def call_with_retry(chain, payload, max_retries=3):
 
 
 async def generate_synthetic_data_async(context_text: str, num_pairs: int, cat: str) -> list[dict]:
+    """문서 묶음으로 교수자 요청과 어드바이저 답변을 만든다.
+
+    Args:
+        context_text: 참고 문서.
+        num_pairs: 만들 쌍 수.
+        cat: 원본 종류(공지·강의계획서·강의평).
+
+    Returns:
+        ``{"instruction", "output"}`` 목록.
+    """
     llm = ChatAnthropic(model="claude-sonnet-5-5", max_tokens=8192)
     parser = JsonOutputParser(pydantic_object=QADataset)
     system_prompt = """당신은 대학 교수자의 수업 운영을 돕는 'AI Advisor'를 학습시키기 위한 고품질 Instruction 데이터 생성 전문가입니다.
@@ -154,7 +197,15 @@ async def generate_synthetic_data_async(context_text: str, num_pairs: int, cat: 
 
 
 async def validate_qa_batch_async(qa_pairs: list[dict], context_text: str) -> list[dict]:
+    """만든 데이터가 문서에 근거하고 요청 유형에 맞는지 검수한다.
 
+    Args:
+        qa_pairs: 검수할 데이터.
+        context_text: 근거 문서.
+
+    Returns:
+        통과한 데이터.
+    """
     llm = ChatAnthropic(model="claude-haiku-5-5", max_tokens=4096)
     parser = JsonOutputParser(pydantic_object=JudgeBatchResult)
 
@@ -186,6 +237,7 @@ async def validate_qa_batch_async(qa_pairs: list[dict], context_text: str) -> li
 
 
 def get_source_category(file_name: str) -> str:
+    """파일 이름으로 원본 종류를 정한다. 모르면 ``unknown``."""
     low = file_name.lower()
     for cat, conf in SOURCES.items():
         if any(match_word in low for match_word in conf["match"]):
@@ -194,6 +246,14 @@ def get_source_category(file_name: str) -> str:
 
 
 def extract_and_format_record(record: dict) -> str:
+    """원본 레코드에서 본문을 찾고 메타데이터를 머리말로 붙인다.
+
+    Args:
+        record: 원본 JSONL 레코드.
+
+    Returns:
+        프롬프트용 문서. 본문이 없으면 빈 문자열.
+    """
     body = ""
     for key in ["content", "text", "body", "article", "review"]:
         if key in record and isinstance(record[key], str) and record[key].strip():
@@ -216,10 +276,23 @@ def extract_and_format_record(record: dict) -> str:
 
 
 def clean_text(text: str) -> str:
+    """게시판 머리·꼬리(이전글, 조회수 등) 줄을 지운다."""
     return BOILERPLATE_LINE.sub("", text).strip()  # 찌꺼기 줄만 제거
 
 
 def is_valid_chunk(text: str, cat: str) -> bool:
+    """데이터를 만들 만한 문서인지 거른다.
+
+    메뉴 경로, 항목 나열처럼 문장이 거의 없는 문서와 '조회된 데이터가 없습니다'가 반복되는
+    강의계획서는 뺀다.
+
+    Args:
+        text: 문서.
+        cat: 원본 종류.
+
+    Returns:
+        쓸 만하면 True.
+    """
     if len(text) < 30 or len(re.findall(r"[가-힣a-zA-Z]", text)) < 15:
         return False
     if cat == "syllabi" and text.count("조회된 데이터가 없습니다") >= 2:
@@ -233,6 +306,11 @@ def is_valid_chunk(text: str, cat: str) -> bool:
 
 
 def iter_file_batches():
+    """원본 파일을 읽어 종류별로 문서를 일정 길이씩 묶는다.
+
+    Returns:
+        종류 → (파일 이름, 묶은 문서) 목록.
+    """
     files = sorted(DATA_DIR.glob("**/*.jsonl"))
     batches_by_cat = {k: [] for k in SOURCES.keys()}
 
@@ -270,12 +348,29 @@ def iter_file_batches():
 
 
 def source_done(cat: str, counts_dict: dict) -> bool:
+    """원본 종류의 목표량을 채웠는지 확인한다. 시험 모드면 한 번만 시도한다.
+
+    Args:
+        cat: 원본 종류.
+        counts_dict: 종류별 통과 개수.
+
+    Returns:
+        더 만들 필요가 없으면 True.
+    """
     if TEST_MODE:
         return attempted[cat] >= 1
     return counts_dict[cat] >= SOURCES[cat]["target"]
 
 
 async def process_batch(combined_text: str, file_name: str, cat: str, done_keys: set) -> None:
+    """문서 묶음 하나를 생성·검수하고 통과한 데이터를 저장한다.
+
+    Args:
+        combined_text: 묶은 문서.
+        file_name: 원본 파일 이름.
+        cat: 원본 종류.
+        done_keys: 처리를 마친 묶음 키.
+    """
     doc_hash = hashlib.md5(combined_text.encode("utf-8")).hexdigest()
     record_key = f"{file_name}_batch::{doc_hash}"
 
@@ -337,6 +432,7 @@ async def process_batch(combined_text: str, file_name: str, cat: str, done_keys:
 
 
 async def main():
+    """이전 진행 상황을 읽고 종류별 목표까지 데이터를 만든다."""
     global passed_counts
     done_keys = set()
 

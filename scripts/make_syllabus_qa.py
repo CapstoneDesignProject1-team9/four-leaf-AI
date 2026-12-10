@@ -30,15 +30,25 @@ CREDITS = [
 
 
 def _pick(options: list[str], key: str) -> str:
+    """키에 따라 항상 같은 질문 문형을 고른다(실행마다 결과가 같게)."""
     return options[int(hashlib.md5(key.encode()).hexdigest(), 16) % len(options)]
 
 
 def _room(row: dict) -> str:
+    """강의실 이름에 호수를 붙인다."""
     room = str(row.get("room") or "").strip()
     return f"{row['classroom']} {room}호" if room else row["classroom"]
 
 
 def make_pairs(row: dict) -> list[tuple[str, str]]:
+    """강의계획서 한 과목의 메타데이터로 질문-답변 쌍을 만든다.
+
+    Args:
+        row: 강의계획서 레코드.
+
+    Returns:
+        (질문, 답변) 목록. 값이 없는 항목은 만들지 않는다.
+    """
     name, code = row["course_name"], row["course_code"]
     f = {"name": name, "code": code}
     subject = f"{name}({code}) 수업"
@@ -77,6 +87,7 @@ def make_pairs(row: dict) -> list[tuple[str, str]]:
 
 
 def main() -> None:
+    """강의계획서 전체로 QA JSONL을 만든다."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", default="knowledge/raw/syllabi/knu_cs_syllabi.jsonl")
     ap.add_argument("--output", default="data/syllabus_qa.jsonl")

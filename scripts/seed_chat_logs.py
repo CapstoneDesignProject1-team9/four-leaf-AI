@@ -113,11 +113,21 @@ SEED_QUESTIONS = {
 
 
 def clear_seed() -> int:
+    """시드로 넣은 질문(model_name='seed')만 지운다.
+
+    Returns:
+        지운 행 수.
+    """
     with _connect() as connection:
         return connection.execute("DELETE FROM chat_logs WHERE model_name = 'seed'").rowcount
 
 
 def insert_seed() -> int:
+    """시연용 학생 질문을 최근 30일에 고르게 나눠 넣는다.
+
+    Returns:
+        넣은 질문 수.
+    """
     questions = [q for qs in SEED_QUESTIONS.values() for q in qs]
     with _connect() as connection:
         for i, question in enumerate(questions):
@@ -135,6 +145,7 @@ def insert_seed() -> int:
 
 
 def main() -> None:
+    """기존 시드를 지우고 다시 넣는다. ``--clear``면 지우기만 한다."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

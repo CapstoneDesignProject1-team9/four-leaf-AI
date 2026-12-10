@@ -25,10 +25,20 @@ JUNK_PATTERNS = {
 
 
 def normalize(text: str) -> str:
+    """중복 판정용으로 공백을 하나로 줄이고 대소문자를 무시한다."""
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
 def junk_reason(instruction: str, output: str) -> str | None:
+    """질문·답변에 쓰레기 패턴이 있는지 확인한다.
+
+    Args:
+        instruction: 질문.
+        output: 답변.
+
+    Returns:
+        걸린 패턴 이름. 깨끗하면 None.
+    """
     combined = f"{instruction}\n{output}"
     for name, pattern in JUNK_PATTERNS.items():
         if pattern.search(combined):
@@ -37,6 +47,17 @@ def junk_reason(instruction: str, output: str) -> str | None:
 
 
 def clean(input_path: Path, output_path: Path, min_instruction: int, min_output: int) -> Counter:
+    """QA JSONL에서 깨진 줄, 너무 짧은 줄, 쓰레기 줄, 중복 질문을 빼고 저장한다.
+
+    Args:
+        input_path: 입력 JSONL.
+        output_path: 출력 JSONL.
+        min_instruction: 질문 최소 글자 수.
+        min_output: 답변 최소 글자 수.
+
+    Returns:
+        읽은 줄 수와 이유별 제외 수.
+    """
     stats: Counter = Counter()
     seen: set[str] = set()
     with input_path.open(encoding="utf-8") as src, output_path.open("w", encoding="utf-8") as dst:
@@ -70,6 +91,7 @@ def clean(input_path: Path, output_path: Path, min_instruction: int, min_output:
 
 
 def main() -> None:
+    """명령줄 인자를 읽고 정리 결과를 출력한다."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
