@@ -1,7 +1,8 @@
 import pytest
 from langchain_core.documents import Document
 
-from app.chains.rag_chain import clarify, filter_by_term, merge_candidates, pick_section
+from app.chains.clarify import clarify
+from app.chains.rag_chain import filter_by_term, merge_candidates, pick_section
 from app.chains.semester import Term
 
 NOW = Term(2026, "2")

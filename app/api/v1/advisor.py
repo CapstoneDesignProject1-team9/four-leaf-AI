@@ -38,11 +38,15 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 
 class _RawGroup(BaseModel):
+    """Claude가 돌려주는 질문 묶음 하나."""
+
     label: str = Field(description="질문 유형 이름 (짧은 한국어)")
     question_ids: list[int] = Field(description="이 유형에 속한 학생 질문 번호")
 
 
 class _Grouping(BaseModel):
+    """Claude 질문 분류 결과의 JSON 스키마(structured output)."""
+
     task: Task = Field(
         description=(
             "교수자가 원하는 작업. summary=어떤 질문이 많았는지, report=종합 리포트, "
@@ -123,16 +127,28 @@ TASK_NAMES = {
 
 @dataclass
 class Analysis:
+    """검증을 거친 질문 분류 결과.
+
+    Attributes:
+        task: 수행할 작업(summary, report, difficulty, quiz, exam).
+        item_count: 퀴즈·시험문제의 문항 수. 분석 작업이면 None.
+        topic: 교수자가 물은 주제. 전체 대상이면 None.
+        groups: 질문 유형별 집계(많은 순).
+        prompt_examples: ``groups``와 같은 순서로, 답변 프롬프트에 넣을 유형별 질문.
+        matched: 주제와 관련된 질문 수.
+    """
+
     task: str
     item_count: int | None
     topic: str | None
     groups: list[QuestionGroup]
-    prompt_examples: list[list[str]]  # groups와 같은 순서, 유형별 프롬프트용 질문
+    prompt_examples: list[list[str]]
     matched: int
 
 
 @lru_cache(maxsize=1)
 def _claude() -> AsyncAnthropic:
+    """프로세스에서 하나만 만드는 Claude 클라이언트."""
     return AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY or None)
 
 
@@ -143,6 +159,18 @@ _GROUPING_FORMAT = {
 
 
 async def group_with_claude(question: str, questions: list[StoredQuestion]) -> dict:
+    """교수자 질문의 작업·주제를 정하고 관련 학생 질문을 유형별로 묶는다.
+
+    Args:
+        question: 교수자 질문.
+        questions: 분석 대상 학생 질문.
+
+    Returns:
+        ``_Grouping`` 스키마의 dict. 질문 번호는 아직 검증 전이다.
+
+    Raises:
+        RuntimeError: Claude가 응답을 끝까지 만들지 못했을 때(토큰 한도, 거절 등).
+    """
     listing = "\n".join(f"[{q.id}] {' '.join(q.question.split())}" for q in questions)
     response = await _claude().beta.messages.create(
         model=settings.ADVISOR_MODEL,
@@ -162,10 +190,12 @@ async def group_with_claude(question: str, questions: list[StoredQuestion]) -> d
 
 
 def _clean_task(value: object) -> str:
+    """알 수 없는 작업이면 summary로 본다."""
     return value if isinstance(value, str) and value in TASKS else "summary"
 
 
 def _clean_items(task: str, value: object) -> int | None:
+    """문항 수를 1~MAX_ITEMS로 맞춘다. 생성 작업이 아니면 None, 값이 없으면 기본값."""
     if task not in GENERATION_TASKS:
         return None
     try:
@@ -176,7 +206,18 @@ def _clean_items(task: str, value: object) -> int | None:
 
 
 def build_analysis(raw: dict, questions: list[StoredQuestion]) -> Analysis:
-    """Claude 결과에서 실제로 있는 번호만 남기고(중복 제거) 유형별 건수와 대표 질문을 만든다."""
+    """Claude 분류 결과를 실제 기록과 대조해 유형별 건수와 대표 질문을 만든다.
+
+    Claude가 만든 숫자는 믿지 않는다. 실제로 있는 질문 번호만 남기고(한 질문은 한 유형에만),
+    건수는 코드가 센다.
+
+    Args:
+        raw: ``group_with_claude`` 결과.
+        questions: Claude에 보낸 학생 질문.
+
+    Returns:
+        검증된 분석 결과. 유형은 건수가 많은 순, 대표 질문은 최신순이다.
+    """
     by_id = {q.id: q for q in questions}
     task = _clean_task(raw.get("task"))
     topic = raw.get("topic") or None
@@ -215,6 +256,7 @@ def build_analysis(raw: dict, questions: list[StoredQuestion]) -> Analysis:
 
 
 def _period_text(days: int | None) -> str:
+    """분석 기간을 문장으로 쓴다."""
     return (
         f"최근 {days}일"
         if days
@@ -223,6 +265,7 @@ def _period_text(days: int | None) -> str:
 
 
 def _groups_text(groups: list[QuestionGroup], examples: list[list[str]] | None = None) -> str:
+    """유형별 집계를 번호 목록으로 쓴다. ``examples``가 없으면 각 유형의 대표 질문을 쓴다."""
     lines = []
     for i, g in enumerate(groups, 1):
         lines.append(f"{i}. {g.label} ({g.count}건)")
@@ -234,6 +277,20 @@ def _groups_text(groups: list[QuestionGroup], examples: list[list[str]] | None =
 async def write_answer_with_claude(
     question: str, analysis: Analysis, total: int, days: int | None
 ) -> str:
+    """작업별 지침에 따라 교수자에게 보여줄 답변을 Claude로 쓴다.
+
+    Args:
+        question: 교수자 질문.
+        analysis: 검증된 분석 결과.
+        total: 분석 기간의 전체 학생 질문 수.
+        days: 분석 기간(일). None이면 보관 기간 전체.
+
+    Returns:
+        답변 본문.
+
+    Raises:
+        RuntimeError: Claude가 거절했거나 빈 답변을 돌려줬을 때.
+    """
     system = _TASK_SYSTEMS[analysis.task]
     if analysis.item_count is not None:
         system = system.replace("{item_count}", str(analysis.item_count))
@@ -260,6 +317,15 @@ async def write_answer_with_claude(
 
 
 def fallback_answer(analysis: Analysis, days: int | None) -> str:
+    """Claude 답변 생성이 실패했을 때 집계 결과를 그대로 문장으로 만든다.
+
+    Args:
+        analysis: 검증된 분석 결과.
+        days: 분석 기간(일).
+
+    Returns:
+        기간·관련 질문 수·유형별 집계가 담긴 답변.
+    """
     subject = f"'{analysis.topic}' 관련" if analysis.topic else "전체"
     head = ""
     if analysis.task in GENERATION_TASKS:
@@ -272,11 +338,20 @@ def fallback_answer(analysis: Analysis, days: int | None) -> str:
 
 
 @router.post("/ask", response_model=AdvisorAskResponse)
-async def ask_advisor(request: AdvisorAskRequest):
-    """교수자의 자유 질문에 답한다.
+async def ask_advisor(request: AdvisorAskRequest) -> AdvisorAskResponse:
+    """교수자의 자유 질문에 학생 질문 기록을 근거로 답한다.
 
     예: '컴퓨터구조 관련 학생들 질문은 뭐가 많았어?', '학생들 리포트 써줘',
     '학생들이 어려워하는 부분 알려줘', '운영체제 퀴즈 5문제 만들어줘', '시험문제 만들어줘'
+
+    Args:
+        request: 교수자 질문과 분석 기간.
+
+    Returns:
+        답변과 유형별 집계. 답변 생성만 실패하면 집계를 문장으로 만든 답변을 돌려준다.
+
+    Raises:
+        HTTPException: 기록 조회나 Claude 질문 분류가 실패하면 503.
     """
     try:
         # 블로킹 DB 호출이 이벤트 루프를 막지 않도록 스레드에서 실행한다.

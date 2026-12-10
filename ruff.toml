@@ -3,10 +3,18 @@ target-version = "py312"
 line-length = 100
 
 [lint]
-select = ["E", "F", "I", "N", "W", "UP"]
+select = ["E", "F", "I", "N", "W", "UP", "D"]
 ignore = [
     "E501",  # line too long (formatter가 처리)
+    "D107",  # __init__ 인자는 클래스 docstring의 Args에 쓴다 (Google 스타일)
 ]
+
+[lint.pydocstyle]
+convention = "google"
+
+[lint.per-file-ignores]
+"tests/**" = ["D"]
+"conftest.py" = ["D"]
 
 [format]
 quote-style = "double"

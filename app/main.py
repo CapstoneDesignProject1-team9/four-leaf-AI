@@ -1,3 +1,6 @@
+"""FastAPI 앱 진입점. 튜터·어드바이저·헬스체크 라우터를 묶는다."""
+
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -9,15 +12,21 @@ from app.storage.chat_logs import initialize_chat_log_store
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    """앱 시작/종료 시 실행되는 lifecycle 훅"""
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """서버가 요청을 받기 전에 대화 기록 테이블과 검색 색인을 준비한다.
+
+    Args:
+        app: 실행 중인 FastAPI 앱.
+
+    Yields:
+        준비가 끝나면 한 번 넘겨주고, 서버가 멈출 때 돌아온다.
+    """
     initialize_chat_log_store()
-    # 시작: 벡터스토어 초기화
+    # 임베딩 모델(torch)을 import 시점이 아니라 서버 시작 시점에 불러온다.
     from app.chains.rag_chain import init_vectorstore
 
     await init_vectorstore()
     yield
-    # 종료: 리소스 정리 (필요시)
 
 
 app = FastAPI(
@@ -27,7 +36,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS 설정 (Frontend → AI 직접 호출 또는 Nginx 프록시)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.ALLOWED_ORIGINS,
@@ -36,7 +44,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 라우터 등록
 app.include_router(health.router, tags=["health"])
 app.include_router(chat.router, prefix="/api/v1/tutor", tags=["tutor"])
 app.include_router(advisor.router, prefix="/api/v1/advisor", tags=["advisor"])

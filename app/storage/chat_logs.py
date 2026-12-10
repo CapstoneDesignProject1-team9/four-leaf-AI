@@ -1,7 +1,7 @@
-"""PostgreSQL persistence for student chat questions and the tutor's answers.
+"""학생 질문과 튜터 답변을 PostgreSQL(chat_logs)에 저장한다.
 
-Rows older than CHAT_LOG_RETENTION_MONTHS are deleted on startup, before advisor
-queries, and at most once an hour while new questions arrive.
+보관 기간(``CHAT_LOG_RETENTION_MONTHS``)이 지난 기록은 서버 시작 시, 어드바이저 조회 전,
+그리고 새 질문이 들어올 때 한 시간에 한 번까지 지운다.
 """
 
 from __future__ import annotations
@@ -17,12 +17,23 @@ import psycopg
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+# 되묻는 답변을 표시하는 model_name. 다음 턴에서 직전 질문과 합치고, 어드바이저 집계에서 뺀다.
+CLARIFY_MODEL = "clarify"
 _PURGE_INTERVAL_S = 3600.0
 _last_purge = 0.0
 
 
 @dataclass(frozen=True)
 class StoredQuestion:
+    """어드바이저가 분석하는 저장된 학생 질문.
+
+    Attributes:
+        id: chat_logs 행 번호.
+        question: 학생 질문(되물은 답이 합쳐진 질문일 수 있다).
+        answer: 튜터 답변. 답변 전이거나 실패했으면 None.
+        created_at: 질문 시각.
+    """
+
     id: int
     question: str
     answer: str | None
@@ -30,6 +41,7 @@ class StoredQuestion:
 
 
 def _connect() -> psycopg.Connection:
+    """설정의 DB에 새 연결을 연다."""
     return psycopg.connect(
         host=settings.DB_HOST,
         port=settings.DB_PORT,
@@ -41,7 +53,11 @@ def _connect() -> psycopg.Connection:
 
 
 def initialize_chat_log_store() -> None:
-    """Create the table, copy questions from the legacy table once, and purge old rows."""
+    """chat_logs 테이블을 만들고 보관 기간이 지난 기록을 지운다.
+
+    이전 버전의 student_questions 테이블이 있고 chat_logs가 비어 있으면, 원래 시각을 유지한 채
+    질문을 한 번 옮긴다.
+    """
     with _connect() as connection:
         connection.execute(
             """
@@ -63,7 +79,6 @@ def initialize_chat_log_store() -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_logs_created_at ON chat_logs(created_at)"
         )
-        # Questions saved before answers were stored keep their original timestamps.
         legacy = connection.execute("SELECT to_regclass('public.student_questions')").fetchone()
         empty = connection.execute("SELECT NOT EXISTS (SELECT 1 FROM chat_logs)").fetchone()
         if legacy and legacy[0] and empty and empty[0]:
@@ -78,7 +93,11 @@ def initialize_chat_log_store() -> None:
 
 
 def purge_expired_chat_logs() -> int:
-    """Delete rows past the retention period and return how many were removed."""
+    """보관 기간이 지난 기록을 지운다.
+
+    Returns:
+        지운 행 수.
+    """
     global _last_purge
     with _connect() as connection:
         deleted = connection.execute(
@@ -92,7 +111,15 @@ def purge_expired_chat_logs() -> int:
 
 
 def create_chat_log(*, question: str, session_id: str | None) -> int:
-    """Store the question before the answer is generated and return its row id."""
+    """답변을 만들기 전에 질문을 저장한다.
+
+    Args:
+        question: 학생 질문.
+        session_id: 대화 세션 ID.
+
+    Returns:
+        새 행 번호. 답변이 나오면 이 번호로 같은 행을 채운다.
+    """
     if time.monotonic() - _last_purge > _PURGE_INTERVAL_S:
         try:
             purge_expired_chat_logs()
@@ -110,6 +137,14 @@ def create_chat_log(*, question: str, session_id: str | None) -> int:
 def complete_chat_log(
     log_id: int, *, answer: str, model_name: str | None, sources: list[str]
 ) -> None:
+    """질문 행에 답변을 기록한다.
+
+    Args:
+        log_id: ``create_chat_log``가 돌려준 행 번호.
+        answer: 튜터 답변.
+        model_name: 답한 모델. 되물은 답변이면 ``CLARIFY_MODEL``.
+        sources: 근거 자료 URL.
+    """
     with _connect() as connection:
         connection.execute(
             """
@@ -123,6 +158,12 @@ def complete_chat_log(
 
 
 def fail_chat_log(log_id: int, *, error: str) -> None:
+    """답변 생성에 실패했다고 기록한다.
+
+    Args:
+        log_id: ``create_chat_log``가 돌려준 행 번호.
+        error: 오류 내용. 1000자까지만 저장한다.
+    """
     with _connect() as connection:
         connection.execute(
             "UPDATE chat_logs SET status = 'failed', error = %s WHERE id = %s",
@@ -131,13 +172,22 @@ def fail_chat_log(log_id: int, *, error: str) -> None:
 
 
 def fetch_recent_questions(*, days: int | None, limit: int) -> list[StoredQuestion]:
-    """Return up to `limit` of the newest questions, optionally within the last `days` days."""
-    # 되물은 턴은 다음 턴에 학생 답과 합친 질문으로 다시 저장되므로 빼서 두 번 세지 않는다.
+    """어드바이저가 분석할 최근 학생 질문을 가져온다.
+
+    되물은 턴은 다음 턴에 학생 답과 합친 질문으로 다시 저장되므로 빼서 두 번 세지 않는다.
+
+    Args:
+        days: 최근 며칠만 볼지. None이면 보관 기간 전체.
+        limit: 최대 개수.
+
+    Returns:
+        최신순 질문 목록.
+    """
     query = (
         "SELECT id, question, answer, created_at FROM chat_logs"
-        " WHERE model_name IS DISTINCT FROM 'clarify'"
+        " WHERE model_name IS DISTINCT FROM %s"
     )
-    params: list[object] = []
+    params: list[object] = [CLARIFY_MODEL]
     if days is not None:
         query += " AND created_at >= now() - make_interval(days => %s)"
         params.append(days)
@@ -149,7 +199,15 @@ def fetch_recent_questions(*, days: int | None, limit: int) -> list[StoredQuesti
 
 
 def pending_clarification(session_id: str, *, within_minutes: int = 30) -> str | None:
-    """이 세션의 마지막 턴이 최근에 되물은 답변이었다면 그때의 학생 질문을 돌려준다."""
+    """세션의 마지막 턴이 최근에 되물은 답변이었는지 확인한다.
+
+    Args:
+        session_id: 대화 세션 ID.
+        within_minutes: 이 시간(분)보다 오래된 되물음은 무시한다.
+
+    Returns:
+        되물었던 턴의 학생 질문. 아니면 None.
+    """
     with _connect() as connection:
         row = connection.execute(
             """
@@ -159,4 +217,4 @@ def pending_clarification(session_id: str, *, within_minutes: int = 30) -> str |
             """,
             (session_id, within_minutes),
         ).fetchone()
-    return row[0] if row and row[1] == "clarify" else None
+    return row[0] if row and row[1] == CLARIFY_MODEL else None
