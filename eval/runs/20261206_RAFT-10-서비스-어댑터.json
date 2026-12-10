@@ -1,0 +1,52 @@
+{
+  "id": "20261206_RAFT-10-서비스-어댑터",
+  "name": "RAFT 10% (서비스 어댑터)",
+  "created_at": "2026-12-06",
+  "git_commit": "bdef351",
+  "summary_file": "raft10_condition_summary.csv",
+  "n_items": 60,
+  "judge_model": "claude-sonnet-5-5",
+  "note": "RAFT 어댑터(거절 예시 10%), 하이브리드 검색·학기 필터 적용 후 같은 60문항",
+  "conditions": {
+    "Base Model": {
+      "Overall Score": 1.35,
+      "Accuracy": 1.4167,
+      "Completeness": 1.25,
+      "Groundedness": 1.3167,
+      "Usefulness": 1.3833,
+      "ROUGE-L": 0.2219,
+      "Generation Latency (s)": 5.6831,
+      "Hallucination Rate": 0.9167
+    },
+    "Base Model + RAG": {
+      "Overall Score": 3.0833,
+      "Accuracy": 3.6333,
+      "Completeness": 2.7333,
+      "Groundedness": 3.75,
+      "Usefulness": 3.0333,
+      "ROUGE-L": 0.4699,
+      "Generation Latency (s)": 6.2577,
+      "Hallucination Rate": 0.2667
+    },
+    "Base Model + Student LoRA": {
+      "Overall Score": 1.8167,
+      "Accuracy": 2.1833,
+      "Completeness": 1.4333,
+      "Groundedness": 2.25,
+      "Usefulness": 1.8167,
+      "ROUGE-L": 0.1687,
+      "Generation Latency (s)": 4.6847,
+      "Hallucination Rate": 0.6167
+    },
+    "Base Model + Student LoRA + RAG": {
+      "Overall Score": 3.0667,
+      "Accuracy": 3.7667,
+      "Completeness": 2.7667,
+      "Groundedness": 3.7667,
+      "Usefulness": 3.0167,
+      "ROUGE-L": 0.305,
+      "Generation Latency (s)": 10.3896,
+      "Hallucination Rate": 0.1
+    }
+  }
+}
