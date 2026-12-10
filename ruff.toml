@@ -7,6 +7,7 @@ select = ["E", "F", "I", "N", "W", "UP", "D"]
 ignore = [
     "E501",  # line too long (formatter가 처리)
     "D107",  # __init__ 인자는 클래스 docstring의 Args에 쓴다 (Google 스타일)
+    "D403",  # vLLM, iOS 같은 고유명사로 시작하는 한국어 docstring을 허용
 ]
 
 [lint.pydocstyle]
