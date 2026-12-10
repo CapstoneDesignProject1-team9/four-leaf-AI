@@ -1,4 +1,16 @@
-"""Generate evaluation answers through vLLM APIs or local Transformers/PEFT."""
+"""평가셋 질문에 네 가지 조건(Base, Base+RAG, Base+LoRA, LoRA+RAG)으로 답변을 만든다.
+
+백엔드:
+    vllm: vLLM 서버(OpenAI 호환)로 생성하고, RAG 조건은 AI 서버의 튜터 API를 부른다.
+    transformers: GPU에서 Transformers/PEFT로 직접 생성한다(RAG 없는 조건).
+    transformers-rag: 같은 프로세스에서 검색하고 Transformers로 생성한다.
+    rag-local: 같은 프로세스에서 검색하고 vLLM으로 생성한다(Base+RAG만).
+
+답변·검색 문맥·생성 시간은 평가셋 JSON의 ``models``, ``contexts``, ``generation_latency_s``에 채운다.
+
+실행:
+    python eval/generate_answers.py --dataset student_eval_dataset.json --backend transformers-rag
+"""
 
 import argparse
 import asyncio
@@ -36,12 +48,27 @@ MODE_KEYS = {
 # The student evaluation compares these four conditions; --mode all generates exactly these.
 STUDENT_MODES = ("base", "rag", "student_lora", "student_lora_rag")
 RAG_MODES = {"rag", "student_lora_rag"}
+# RAG 없는 조건에 쓰는 system 프롬프트. RAG 조건은 build_prompt가 페르소나를 이미 담고 있다.
+TUTOR_SYSTEM = (
+    "당신은 경북대학교 컴퓨터학부 학생을 돕는 AI 튜터입니다. "
+    "한국어로 질문에 직접 답하고, 모르는 내용은 추측하지 마세요."
+)
 # 서빙(app/core/config.py VLLM_FREQUENCY_PENALTY)과 같은 반복 벌점. 생성한 토큰에만 건다.
 FREQUENCY_PENALTY = float(os.getenv("VLLM_FREQUENCY_PENALTY", "0.3"))
 
 
 def frequency_penalty_processor(prompt_len: int, penalty: float):
-    """vLLM frequency_penalty와 같게: 생성된 토큰의 등장 횟수 × penalty를 logit에서 뺀다."""
+    """Transformers 생성에 vLLM ``frequency_penalty``와 같은 반복 벌점을 건다.
+
+    생성한 토큰마다 등장 횟수 × penalty를 logit에서 뺀다. 프롬프트 토큰에는 걸지 않는다.
+
+    Args:
+        prompt_len: 프롬프트 토큰 수. 그 뒤부터 생성한 토큰으로 본다.
+        penalty: 벌점 계수.
+
+    Returns:
+        ``generate(logits_processor=...)``에 넘길 목록.
+    """
     from transformers import LogitsProcessor, LogitsProcessorList
 
     class _Penalty(LogitsProcessor):
@@ -58,7 +85,14 @@ def frequency_penalty_processor(prompt_len: int, penalty: float):
 
 
 def build_generation_question(item: dict) -> str:
-    """Include the professor scenario's student-question bundle in the model prompt."""
+    """모델에 보낼 질문을 만든다. 교수자 시나리오면 학생 질문 묶음을 붙인다.
+
+    Args:
+        item: 평가셋 문항.
+
+    Returns:
+        질문 문자열.
+    """
     question = str(item.get("question", ""))
     student_questions = item.get("student_questions") or []
     if student_questions:
@@ -69,7 +103,15 @@ def build_generation_question(item: dict) -> str:
 
 
 class LocalTransformersBackend:
-    """Load one base model and switch between base and local LoRA adapters."""
+    """기반 모델 하나를 올려 두고 기반 모델과 로컬 LoRA 어댑터를 바꿔 가며 생성한다.
+
+    Args:
+        load_student: 학생용 LoRA를 불러올지.
+        load_professor: 교수자용 LoRA를 불러올지.
+
+    Raises:
+        RuntimeError: 모델 폴더가 없거나 CUDA GPU가 없을 때.
+    """
 
     def __init__(self, load_student: bool = True, load_professor: bool = False) -> None:
         import torch
@@ -133,6 +175,18 @@ class LocalTransformersBackend:
         self.model.generation_config.top_p = None
 
     def generate_prompt(self, text: str, mode: str = "base") -> str:
+        """프롬프트 하나에 결정적(greedy)으로 답한다.
+
+        Args:
+            text: 사용자 메시지(RAG 조건이면 ``build_prompt`` 결과).
+            mode: 생성 조건. LoRA 조건이면 해당 어댑터를 켠다.
+
+        Returns:
+            생성한 답변.
+
+        Raises:
+            RuntimeError: LoRA 조건인데 어댑터를 불러오지 않았을 때.
+        """
         is_peft_model = hasattr(self.model, "peft_config")
         if mode in {"student_lora", "student_lora_rag"}:
             if not is_peft_model:
@@ -150,7 +204,7 @@ class LocalTransformersBackend:
                 0,
                 {
                     "role": "system",
-                    "content": "당신은 경북대학교 컴퓨터학부 학생을 돕는 AI 튜터입니다. 한국어로 질문에 직접 답하고, 모르는 내용은 추측하지 마세요.",
+                    "content": TUTOR_SYSTEM,
                 },
             )
         # return_dict=True: transformers 4.x는 텐서, 5.x는 dict를 돌려주므로 dict로 고정한다.
@@ -194,23 +248,45 @@ class LocalTransformersBackend:
         ).strip()
 
     def generate(self, question: str, mode: str) -> dict:
+        """RAG 없이 질문에 답한다.
+
+        Args:
+            question: 질문.
+            mode: 생성 조건.
+
+        Returns:
+            ``{"answer": 답변, "contexts": []}``.
+        """
         answer = self.generate_prompt(question, mode)
         return {"answer": answer, "contexts": []}
 
 
 class TransformersPromptAdapter:
-    """Use a local Transformers model behind the repository's existing RAG chain."""
+    """로컬 Transformers 모델을 저장소의 RAG 체인에 LLM으로 끼워 쓰는 어댑터.
+
+    Args:
+        backend: 생성에 쓸 로컬 모델.
+        mode: 생성 조건.
+    """
 
     def __init__(self, backend: LocalTransformersBackend, mode: str = "base") -> None:
         self.backend = backend
         self.mode = mode
 
     def invoke(self, prompt: str) -> SimpleNamespace:
+        """LangChain 채팅 모델처럼 프롬프트에 답한다.
+
+        Args:
+            prompt: 프롬프트.
+
+        Returns:
+            ``content`` 속성에 답변이 담긴 객체.
+        """
         return SimpleNamespace(content=self.backend.generate_prompt(str(prompt), mode=self.mode))
 
 
 class LocalRAGBackend:
-    """Run the repository's Chroma/BGE-M3 RAG chain in-process; generation goes to vLLM (temperature 0)."""
+    """저장소의 Chroma/BGE-M3 RAG 체인을 같은 프로세스에서 돌리고 생성은 vLLM(temperature 0)으로 한다."""
 
     def __init__(self) -> None:
         from app.chains.rag_chain import build_rag_chain
@@ -219,6 +295,14 @@ class LocalRAGBackend:
         self.chain = build_rag_chain(self.model_name)
 
     def generate(self, question: str) -> dict:
+        """검색 자료를 근거로 질문에 답한다.
+
+        Args:
+            question: 질문.
+
+        Returns:
+            ``{"answer": 답변, "contexts": 검색 자료 본문}``.
+        """
         result = self.chain.invoke({"query": question})
         answer = str(result.get("result", "")).strip()
         contexts = [doc.page_content for doc in result.get("source_documents", [])]
@@ -226,18 +310,20 @@ class LocalRAGBackend:
 
 
 async def _post(session: aiohttp.ClientSession, url: str, payload: dict) -> dict:
+    """JSON을 POST하고 응답 JSON을 돌려준다. HTTP 오류면 예외를 던진다."""
     async with session.post(url, json=payload) as response:
         response.raise_for_status()
         return await response.json()
 
 
 async def _generate_vllm(session: aiohttp.ClientSession, question: str, model_name: str) -> dict:
+    """vLLM 채팅 API로 RAG 없이 답한다."""
     payload = {
         "model": model_name,
         "messages": [
             {
                 "role": "system",
-                "content": "당신은 경북대학교 컴퓨터학부 학생을 돕는 AI 튜터입니다. 한국어로 질문에 직접 답하고, 모르는 내용은 추측하지 마세요.",
+                "content": TUTOR_SYSTEM,
             },
             {"role": "user", "content": question},
         ],
@@ -253,6 +339,11 @@ async def _generate_vllm(session: aiohttp.ClientSession, question: str, model_na
 
 
 async def _wait_for_models(session: aiohttp.ClientSession, modes: list[str]) -> None:
+    """필요한 모델이 vLLM에 모두 등록될 때까지 최대 3분 기다린다.
+
+    Raises:
+        RuntimeError: 제한 시간 안에 등록되지 않았을 때.
+    """
     expected = set()
     if any(mode in {"base", "rag"} for mode in modes):
         expected.add(os.getenv("VLLM_BASE_MODEL", "meta-llama/Llama-3.1-8B-Instruct"))
@@ -283,6 +374,19 @@ async def _wait_for_models(session: aiohttp.ClientSession, modes: list[str]) -> 
 
 
 async def generate_one(session: aiohttp.ClientSession, item: dict, mode: str) -> dict:
+    """한 문항을 한 조건으로 답한다.
+
+    Args:
+        session: HTTP 세션.
+        item: 평가셋 문항.
+        mode: 생성 조건(``base``, ``rag``, ``student_lora``, ``student_lora_rag``, ``professor_lora``).
+
+    Returns:
+        ``{"answer": 답변, "contexts": 검색 자료 본문}``.
+
+    Raises:
+        RuntimeError: 조건에 필요한 모델 이름이 설정되지 않았을 때.
+    """
     question = build_generation_question(item)
     if mode in {"base", "student_lora", "professor_lora"}:
         if mode == "base":
@@ -310,6 +414,16 @@ async def generate_one(session: aiohttp.ClientSession, item: dict, mode: str) ->
 
 
 async def main_async(args: argparse.Namespace) -> None:
+    """평가셋 전체에 답변을 만들고 문항마다 결과를 평가셋 파일에 저장한다.
+
+    중간에 멈춰도 ``--start-from``으로 이어서 만들 수 있다.
+
+    Args:
+        args: 명령줄 인자.
+
+    Raises:
+        SystemExit: 평가셋이 없거나 백엔드가 지원하지 않는 조건을 골랐을 때.
+    """
     dataset_path = Path(args.dataset)
     if not dataset_path.is_absolute():
         from_cwd = Path.cwd() / dataset_path
@@ -472,6 +586,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    """명령줄 인자를 읽고 답변 생성을 시작한다."""
     parser = argparse.ArgumentParser(description="Generate answers asynchronously.")
     parser.add_argument(
         "--dataset",
