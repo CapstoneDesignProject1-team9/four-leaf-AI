@@ -1,7 +1,7 @@
-"""Everytime review preprocessing. Standard library only; never edits raw input.
+"""에브리타임 강의평을 전처리한다. 표준 라이브러리만 쓰고 원본은 고치지 않는다.
 
-One output row per review; no chunking, embedding, summarization or rating weighting.
-Existing derived output and report are replaced after input has been processed.
+HTML 태그·제어 문자를 지우고 이메일·주민번호·전화번호를 가린 뒤, 강의평마다 해시를 붙인다.
+지금 튜터 RAG는 공지·강의계획서만 쓰므로 이 데이터는 검색에 쓰지 않는다.
 """
 
 from __future__ import annotations
@@ -33,10 +33,26 @@ RESIDENT_ID = re.compile(r"(?<!\d)\d{6}[ -]?[1-8]\d{6}(?!\d)")
 
 
 def digest(value: str) -> str:
+    """문자열의 SHA-256 해시를 구한다.
+
+    Args:
+        value: 원문.
+
+    Returns:
+        16진수 해시.
+    """
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def normalize(value: str) -> str:
+    """HTML 엔티티·태그를 풀고 공백·줄바꿈·제어 문자를 정리한다.
+
+    Args:
+        value: 강의평 원문.
+
+    Returns:
+        정리한 문자열.
+    """
     text = unicodedata.normalize("NFC", html.unescape(value))
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
     text = re.sub(r"</?(?:p|div|span|b|strong|i|em)\b[^>]*>", "", text, flags=re.I)
@@ -48,6 +64,14 @@ def normalize(value: str) -> str:
 
 
 def mask_personal_data(text: str) -> tuple[str, dict]:
+    """이메일·주민번호·전화번호를 자리표시자로 가린다.
+
+    Args:
+        text: 강의평.
+
+    Returns:
+        (가린 문자열, 종류별 가린 개수). 0개인 종류는 뺀다.
+    """
     counts = {}
     for name, pattern, token in (
         ("email", EMAIL, "[EMAIL]"),
@@ -59,10 +83,20 @@ def mask_personal_data(text: str) -> tuple[str, dict]:
 
 
 def optional_text(value) -> str | None:
+    """문자열이면 정리해서, 비었거나 문자열이 아니면 None."""
     return normalize(value) if isinstance(value, str) and normalize(value) else None
 
 
 def numeric(value, *, integer=False):
+    """평점·추천 수 같은 숫자 필드를 검증한다.
+
+    Args:
+        value: 원본 값.
+        integer: 정수여야 하는지. 아니면 0~5 사이 실수(평점)로 본다.
+
+    Returns:
+        검증한 숫자. 잘못된 값이면 None.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     if not math.isfinite(value) or value < 0:
@@ -73,6 +107,17 @@ def numeric(value, *, integer=False):
 
 
 def clean_record(row: dict) -> dict:
+    """강의평 레코드 하나를 검증하고 정리한다.
+
+    Args:
+        row: 원본 레코드.
+
+    Returns:
+        정리한 레코드(개인정보를 가리고 해시를 붙임).
+
+    Raises:
+        ValueError: 강의 ID나 본문이 잘못됐을 때. 메시지가 제외 사유 코드다.
+    """
     lecture_id = str(row.get("lecture_id") or "")
     if not re.fullmatch(r"[0-9]+", lecture_id):
         raise ValueError("invalid_lecture_id")
@@ -124,6 +169,16 @@ def clean_record(row: dict) -> dict:
 
 
 def prepare(source: Path) -> tuple[list[dict], dict]:
+    """원본 JSONL 전체를 정리한다. 잘못된 줄은 사유를 세고 건너뛴다.
+
+    같은 강의평이 여러 번 있으면 한 번만 쓰고, 내용이 다르면 충돌로 센다.
+
+    Args:
+        source: 원본 JSONL.
+
+    Returns:
+        (정리한 레코드, 건수·제외 사유 보고서).
+    """
     records = {}
     rejected = Counter()
     blank = duplicates = conflicts = input_count = 0
@@ -189,11 +244,25 @@ def prepare(source: Path) -> tuple[list[dict], dict]:
 
 
 def file_hash(path: Path) -> str:
+    """파일 내용의 SHA-256 해시를 구한다. 원본이 바뀌지 않았는지 확인할 때 쓴다.
+
+    Args:
+        path: 파일 경로.
+
+    Returns:
+        16진수 해시.
+    """
     with path.open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def atomic_write(path: Path, text: str) -> None:
+    """파일을 임시 파일에 쓴 뒤 바꿔치기해, 중간에 실패해도 반쯤 쓴 파일이 남지 않게 한다.
+
+    Args:
+        path: 출력 경로.
+        text: 쓸 내용.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -211,6 +280,20 @@ def atomic_write(path: Path, text: str) -> None:
 
 
 def run(source: Path, output: Path, report_path: Path) -> dict:
+    """전처리를 실행하고 출력과 보고서를 저장한다.
+
+    Args:
+        source: 원본 JSONL.
+        output: 출력 JSONL.
+        report_path: 보고서 JSON.
+
+    Returns:
+        보고서.
+
+    Raises:
+        ValueError: 경로가 겹치거나 원본을 덮어쓰려 할 때.
+        RuntimeError: 처리 중 원본 파일이 바뀌었을 때.
+    """
     source, output, report_path = [
         path.expanduser().resolve() for path in (source, output, report_path)
     ]
@@ -239,6 +322,14 @@ def run(source: Path, output: Path, report_path: Path) -> dict:
 
 
 def main(argv=None) -> int:
+    """명령줄 진입점.
+
+    Args:
+        argv: 인자 목록. None이면 ``sys.argv``.
+
+    Returns:
+        종료 코드.
+    """
     parser = argparse.ArgumentParser(description="에타 리뷰 전처리: 원본 보존, 청킹·임베딩 없음")
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)

@@ -58,10 +58,26 @@ SPEC = {
 
 
 def digest(text: str) -> str:
+    """문자열의 SHA-256 해시를 구한다.
+
+    Args:
+        text: 원문.
+
+    Returns:
+        16진수 해시.
+    """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def input_digest(path: Path) -> str:
+    """파일 내용의 SHA-256 해시를 구한다. 원본이 바뀌지 않았는지 확인할 때 쓴다.
+
+    Args:
+        path: 파일 경로.
+
+    Returns:
+        16진수 해시.
+    """
     result = hashlib.sha256()
     with path.open("rb") as file:
         for block in iter(lambda: file.read(1024 * 1024), b""):
@@ -70,6 +86,17 @@ def input_digest(path: Path) -> str:
 
 
 def read_rows(path: Path):
+    """청크 JSONL을 한 줄씩 검증하며 읽는다.
+
+    Args:
+        path: 청크 JSONL.
+
+    Yields:
+        청크 dict.
+
+    Raises:
+        ValueError: JSON 오류, 필수 필드·메타데이터 오류, 본문 해시 불일치가 있을 때(줄 번호 포함).
+    """
     with path.open(encoding="utf-8-sig") as file:
         for number, line in enumerate(file, 1):
             if not line.strip():
@@ -103,6 +130,17 @@ def read_rows(path: Path):
 
 
 def inspect_input(path: Path):
+    """색인 전에 입력 전체를 검사한다. 잘못된 입력이 DB에 반쯤 저장되는 것을 막는다.
+
+    Args:
+        path: 청크 JSONL.
+
+    Returns:
+        (활성 청크 ID 집합, 건수 보고서).
+
+    Raises:
+        ValueError: chunk_id가 겹칠 때.
+    """
     ids, document_ids, post_ids = set(), set(), set()
     sources = Counter()
     for row in read_rows(path):
@@ -123,6 +161,15 @@ def inspect_input(path: Path):
 
 
 def batches(rows, size):
+    """목록을 ``size``개씩 나눈다.
+
+    Args:
+        rows: 항목.
+        size: 묶음 크기.
+
+    Yields:
+        최대 ``size``개 묶음.
+    """
     batch = []
     for row in rows:
         batch.append(row)
@@ -134,6 +181,7 @@ def batches(rows, size):
 
 
 def stored_metadata(row):
+    """ChromaDB에 저장할 메타데이터(문서 ID, 본문 해시, 활성 표시 포함)."""
     return {
         **row["metadata"],
         "document_id": row["document_id"],
@@ -143,6 +191,15 @@ def stored_metadata(row):
 
 
 class Embedder:
+    """고정한 리비전의 BGE-M3로 청크를 임베딩한다. 처음 쓸 때 모델을 불러온다.
+
+    Args:
+        device: ``cpu`` 또는 ``cuda``.
+        cache_dir: 모델 캐시 폴더.
+        revision: 모델 커밋.
+        local_only: 내려받지 않고 캐시만 쓸지.
+    """
+
     def __init__(self, device, cache_dir, revision=MODEL_REVISION, local_only=False):
         self.device = device
         self.cache_dir = Path(cache_dir)
@@ -151,6 +208,11 @@ class Embedder:
         self.model = None
 
     def load(self):
+        """모델을 메모리에 올린다.
+
+        Raises:
+            ValueError: 오프라인인데 캐시에 모델이 없거나, 모델 리비전·임베딩 차원이 맞지 않을 때.
+        """
         if self.model is not None:
             return
         from sentence_transformers import SentenceTransformer
@@ -193,6 +255,17 @@ class Embedder:
             raise ValueError("BGE-M3 출력 차원이 예상과 다릅니다")
 
     def encode(self, texts):
+        """문장들을 정규화된 벡터로 바꾼다.
+
+        Args:
+            texts: 문장 목록.
+
+        Returns:
+            1024차원 벡터 목록.
+
+        Raises:
+            ValueError: 모델 입력 길이를 넘는 문장이 있을 때. 잘라서 임베딩하지 않는다.
+        """
         self.load()
         # max_seq_length 초과를 묵시적으로 잘라내지 않는다.
         tokens = self.model.tokenizer(texts, truncation=False, padding=False)["input_ids"]
@@ -214,6 +287,19 @@ class Embedder:
 
 
 def open_collection(db_path, create=False, collection_name=COLLECTION_NAME):
+    """ChromaDB 컬렉션을 연다.
+
+    Args:
+        db_path: DB 폴더.
+        create: 없으면 만들지.
+        collection_name: 컬렉션 이름.
+
+    Returns:
+        (클라이언트, 컬렉션).
+
+    Raises:
+        ValueError: ``create``가 False인데 DB가 없을 때.
+    """
     import chromadb
     from chromadb.config import Settings
 
@@ -239,6 +325,16 @@ def open_collection(db_path, create=False, collection_name=COLLECTION_NAME):
 
 
 def upsert_batch(collection, embedder, rows):
+    """청크 묶음을 저장한다. 본문 해시가 같은 청크는 다시 임베딩하지 않는다.
+
+    Args:
+        collection: 컬렉션.
+        embedder: 임베딩 모델.
+        rows: 청크 묶음.
+
+    Returns:
+        (새로 임베딩한 수, 재사용한 수).
+    """
     existing = collection.get(ids=[r["chunk_id"] for r in rows], include=["metadatas"])
     saved = dict(zip(existing["ids"], existing["metadatas"]))
     changed, metadata_updates = [], []
@@ -268,6 +364,15 @@ def upsert_batch(collection, embedder, rows):
 
 
 def deactivate_stale(collection, active_ids):
+    """입력에 없는 청크를 지우지 않고 ``active=False``로 표시한다.
+
+    Args:
+        collection: 컬렉션.
+        active_ids: 이번 입력의 chunk_id.
+
+    Returns:
+        비활성으로 바꾼 수.
+    """
     count = 0
     # delete 대신 update이므로 페이지 순서/전체 행 수는 유지된다.
     for offset in range(0, collection.count(), 1000):
@@ -285,6 +390,14 @@ def deactivate_stale(collection, active_ids):
 
 def index(args):
     # 전체 파일 검사 후 DB를 열어 잘못된 입력의 부분 저장을 막는다.
+    """청크 JSONL을 색인한다. 바뀐 청크만 임베딩하고 끝나면 컬렉션을 ``ready``로 표시한다.
+
+    Args:
+        args: 명령줄 인자.
+
+    Raises:
+        ValueError: 기존 색인과 모델 리비전이 다르거나 리비전 정보가 없을 때.
+    """
     fingerprint = input_digest(args.input)
     active_ids, report = inspect_input(args.input)
     print(json.dumps(report, ensure_ascii=False), flush=True)
@@ -329,6 +442,14 @@ def index(args):
 
 
 def search(args):
+    """색인에서 질문과 가까운 청크를 찾아 출력한다.
+
+    Args:
+        args: 명령줄 인자.
+
+    Raises:
+        ValueError: 색인이 끝나지 않았을 때.
+    """
     client, collection = open_collection(args.db, collection_name=args.collection)
     meta = collection.metadata or {}
     if meta.get("index_state") != "ready":
@@ -362,6 +483,7 @@ def search(args):
 
 
 def main():
+    """명령(check, index, search)을 실행한다."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["check", "index", "search"])
     parser.add_argument("question", nargs="?")

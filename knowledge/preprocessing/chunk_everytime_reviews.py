@@ -1,4 +1,4 @@
-"""Split long Everytime reviews without mixing reviews. No embedding or network."""
+"""긴 에브리타임 강의평만 나누고 서로 다른 강의평은 섞지 않는다. 임베딩·네트워크 없음."""
 
 from __future__ import annotations
 
@@ -20,6 +20,15 @@ VERSION = "everytime-chunk-v1"
 
 
 def validate_settings(size: int, overlap: int) -> None:
+    """청크 크기와 겹침 설정을 검증한다.
+
+    Args:
+        size: 청크 최대 글자 수.
+        overlap: 겹칠 글자 수.
+
+    Raises:
+        ValueError: 크기가 32 미만이거나 겹침이 크기의 절반 이상일 때.
+    """
     if size < 32 or overlap < 0 or overlap * 2 >= size:
         raise ValueError(
             "chunk-size는 32 이상, overlap은 0 이상이며 크기의 절반 미만이어야 합니다."
@@ -55,6 +64,19 @@ def split_spans(text: str, size=700, overlap=100) -> list[tuple[int, int]]:
 
 
 def chunk_review(row: dict, size=700, overlap=100) -> list[dict]:
+    """강의평 하나를 청크로 나눈다. 짧은 강의평은 청크 하나가 된다.
+
+    Args:
+        row: 전처리한 강의평.
+        size: 청크 최대 글자 수.
+        overlap: 겹칠 글자 수.
+
+    Returns:
+        청크 목록(강의 메타데이터 포함).
+
+    Raises:
+        ValueError: 필수 필드가 없거나 본문 해시가 맞지 않을 때.
+    """
     for field in ("document_id", "lecture_id", "content"):
         if not isinstance(row.get(field), str) or not row[field].strip():
             raise ValueError(f"missing_or_invalid_{field}")
@@ -108,6 +130,18 @@ def chunk_review(row: dict, size=700, overlap=100) -> list[dict]:
 
 
 def run(source: Path, output: Path, report_path: Path, size=700, overlap=100) -> dict:
+    """전체 강의평을 청크로 나눠 저장하고 보고서를 쓴다.
+
+    Args:
+        source: 전처리한 강의평 JSONL.
+        output: 청크 JSONL.
+        report_path: 보고서 JSON.
+        size: 청크 최대 글자 수.
+        overlap: 겹칠 글자 수.
+
+    Returns:
+        보고서.
+    """
     validate_settings(size, overlap)
     source, output, report_path = [p.expanduser().resolve() for p in (source, output, report_path)]
     if len({source, output, report_path}) != 3:
@@ -174,6 +208,14 @@ def run(source: Path, output: Path, report_path: Path, size=700, overlap=100) ->
 
 
 def main(argv=None) -> int:
+    """명령줄 진입점.
+
+    Args:
+        argv: 인자 목록. None이면 ``sys.argv``.
+
+    Returns:
+        종료 코드.
+    """
     parser = argparse.ArgumentParser(
         description="에타 리뷰 청킹: 긴 리뷰만 분할, 서로 다른 리뷰 혼합 없음"
     )

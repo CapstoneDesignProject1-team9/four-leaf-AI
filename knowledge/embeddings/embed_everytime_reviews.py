@@ -1,7 +1,4 @@
-"""Everytime BGE-M3 indexing using the shared notice embedding engine.
-
-Separate fixed DB/collection. check never loads a model; index/search may do so.
-"""
+"""공지 임베딩 엔진(embed_notices.py)으로 에브리타임 강의평 청크를 BGE-M3 색인한다."""
 
 from __future__ import annotations
 
@@ -21,6 +18,17 @@ COLLECTION = "everytime_reviews_bge_m3_v1"
 
 
 def validate_input(path):
+    """입력이 에브리타임 강의평 청크인지 확인한다.
+
+    Args:
+        path: 청크 JSONL.
+
+    Returns:
+        입력 검사 보고서.
+
+    Raises:
+        ValueError: 다른 종류의 청크가 섞여 있을 때.
+    """
     _, report = engine.inspect_input(path)
     for row in engine.read_rows(path):
         meta = row["metadata"]
@@ -34,6 +42,14 @@ def validate_input(path):
 
 
 def search(args):
+    """색인에서 질문과 가까운 강의평을 찾아 출력한다. 과목명·교수로 거를 수 있다.
+
+    Args:
+        args: 명령줄 인자.
+
+    Raises:
+        ValueError: 색인이 끝나지 않았거나 비어 있을 때.
+    """
     _, collection = engine.open_collection(args.db, collection_name=args.collection)
     meta = collection.metadata or {}
     if meta.get("index_state") != "ready" or not meta.get("model_revision"):
@@ -70,6 +86,14 @@ def search(args):
 
 
 def main(argv=None):
+    """명령(check, index, search)을 실행한다.
+
+    Args:
+        argv: 인자 목록. None이면 ``sys.argv``.
+
+    Returns:
+        종료 코드.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["check", "index", "search"])
     parser.add_argument("question", nargs="?")

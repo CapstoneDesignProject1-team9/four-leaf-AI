@@ -26,6 +26,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 def normalize_text(value: object) -> str:
+    """유니코드(NFC)·줄바꿈·공백을 정리하고 제어 문자를 지운다.
+
+    Args:
+        value: 원문. None이면 빈 문자열로 본다.
+
+    Returns:
+        정리한 문자열. 빈 줄은 최대 한 줄만 남긴다.
+    """
     text = unicodedata.normalize("NFC", str(value or ""))
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u00a0", " ")
     text = text.replace("\ufeff", "").replace("\u200b", "")
@@ -35,6 +43,16 @@ def normalize_text(value: object) -> str:
 
 
 def stable_url(value: object) -> str:
+    """중복 판정용으로 URL을 정규화한다.
+
+    ``nonce``·``page`` 같은 바뀌는 쿼리를 빼고 나머지 쿼리를 정렬한다.
+
+    Args:
+        value: URL.
+
+    Returns:
+        정규화한 URL.
+    """
     parts = urlsplit(str(value or ""))
     query = sorted(
         (k, v)
@@ -45,6 +63,14 @@ def stable_url(value: object) -> str:
 
 
 def digest(text: str) -> str:
+    """문자열의 SHA-256 해시를 구한다.
+
+    Args:
+        text: 원문.
+
+    Returns:
+        16진수 해시.
+    """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -54,6 +80,17 @@ OCR_OVERRIDE_DIR = Path(__file__).resolve().parents[1] / "ocr_overrides"
 
 def ocr_source(post_id: str, ocr_text: object) -> tuple[object, str]:
     # post_id가 게시글 번호이거나 공지 URL(…wr_id=번호)인 크롤 결과를 모두 받는다.
+    """첨부 이미지의 OCR 텍스트를 고른다.
+
+    ``knowledge/ocr_overrides/<wr_id>.md``에 사람이 고친 본문이 있으면 그것을 쓴다.
+
+    Args:
+        post_id: 게시글 번호 또는 공지 URL.
+        ocr_text: 크롤러가 남긴 OCR 결과.
+
+    Returns:
+        (텍스트, 출처). 출처는 ``manual`` 또는 ``ocr``.
+    """
     wr_id = re.search(r"wr_id=(\d+)", post_id)
     override = OCR_OVERRIDE_DIR / f"{wr_id.group(1) if wr_id else post_id}.md"
     if override.is_file():
@@ -62,6 +99,19 @@ def ocr_source(post_id: str, ocr_text: object) -> tuple[object, str]:
 
 
 def prepare(path: Path) -> tuple[list[dict], dict]:
+    """크롤링한 공지 JSONL을 본문·첨부·OCR 출처별 RAG 문서로 바꾼다.
+
+    같은 게시글이 여러 번 크롤링됐으면 한 번만 쓴다.
+
+    Args:
+        path: 공지 원본 JSONL.
+
+    Returns:
+        (문서 목록, 건수 보고서).
+
+    Raises:
+        ValueError: 줄이 JSON 객체가 아닐 때(몇 번째 줄인지 알려준다).
+    """
     posts: dict[str, dict] = {}
     duplicates = 0
     with path.open(encoding="utf-8-sig") as file:
@@ -173,6 +223,12 @@ def prepare(path: Path) -> tuple[list[dict], dict]:
 
 
 def write_output(path: Path, content: str) -> None:
+    """파일을 임시 파일에 쓴 뒤 바꿔치기해, 중간에 실패해도 반쯤 쓴 파일이 남지 않게 한다.
+
+    Args:
+        path: 출력 경로.
+        content: 쓸 내용.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     name = None
     try:
@@ -192,6 +248,7 @@ def write_output(path: Path, content: str) -> None:
 def main() -> None:
     # 기본 경로는 실행 폴더가 아닌 이 파일의 프로젝트 루트를 기준으로 한다.
     # 사용자가 지정한 상대 경로는 기존처럼 현재 실행 폴더를 기준으로 한다.
+    """공지 원본을 전처리해 문서 JSONL과 보고서를 저장한다."""
     project_root = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(

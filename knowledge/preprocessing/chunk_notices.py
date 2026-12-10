@@ -43,15 +43,41 @@ MIN_BODY_SIZE = 100
 
 
 def sha256_text(value: str) -> str:
+    """문자열의 SHA-256 해시를 구한다.
+
+    Args:
+        value: 원문.
+
+    Returns:
+        16진수 해시.
+    """
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def normalize_text(value: object) -> str:
+    """줄바꿈을 통일하고 세 줄 이상 빈 줄을 한 줄로 줄인다.
+
+    벡터 DB의 청크 해시가 이 결과에 기대므로 바꾸면 다시 색인해야 한다.
+
+    Args:
+        value: 원문.
+
+    Returns:
+        정리한 문자열.
+    """
     text = str(value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     return re.sub(r"\n{3,}", "\n\n", text)
 
 
 def build_header(metadata: dict) -> str:
+    """청크마다 앞에 붙일 머리말(제목·게시일·첨부파일 이름)을 만든다.
+
+    Args:
+        metadata: 문서 메타데이터.
+
+    Returns:
+        머리말 줄.
+    """
     lines = [f"제목: {normalize_text(metadata.get('title')) or '(제목 없음)'}"]
     date = normalize_text(metadata.get("date"))
     attachment_name = normalize_text(metadata.get("attachment_name"))
@@ -109,6 +135,15 @@ def semantic_pieces(text: str, limit: int) -> list[str]:
 
 
 def overlap_tail(text: str, target: int) -> str:
+    """다음 청크에 겹쳐 넣을 앞 청크의 끝부분을 자른다. 단어 중간에서 자르지 않는다.
+
+    Args:
+        text: 앞 청크 본문.
+        target: 겹칠 글자 수.
+
+    Returns:
+        겹칠 끝부분.
+    """
     if target <= 0 or not text:
         return ""
     if len(text) <= target:
@@ -142,6 +177,17 @@ def split_text(text: str, limit: int, overlap: int) -> list[str]:
 
 
 def load_documents(path: Path) -> list[dict]:
+    """전처리된 문서 JSONL을 읽고 문서 ID가 겹치지 않는지 확인한다.
+
+    Args:
+        path: 문서 JSONL.
+
+    Returns:
+        문서 목록.
+
+    Raises:
+        ValueError: JSON 오류, 필수 필드 누락, 문서 ID 중복이 있을 때.
+    """
     documents: list[dict] = []
     document_ids: set[str] = set()
     with path.open("r", encoding="utf-8-sig") as file:
@@ -171,6 +217,22 @@ def chunk_documents(
     chunk_size: int,
     chunk_overlap: int,
 ) -> tuple[list[dict], dict]:
+    """문서를 머리말을 붙인 청크로 나눈다.
+
+    문단 경계에서 먼저 자르고, 긴 문단은 문장·공백 경계에서 자른다. 청크 사이는
+    ``chunk_overlap``만큼 겹친다.
+
+    Args:
+        documents: 문서.
+        chunk_size: 청크 최대 글자 수(머리말 포함).
+        chunk_overlap: 겹칠 글자 수.
+
+    Returns:
+        (청크 목록, 건수·제외 사유 보고서).
+
+    Raises:
+        ValueError: 크기 설정이 맞지 않을 때.
+    """
     if chunk_size <= MIN_BODY_SIZE:
         raise ValueError(f"chunk_size는 {MIN_BODY_SIZE}보다 커야 합니다")
     if chunk_overlap < 0 or chunk_overlap >= chunk_size:
@@ -238,6 +300,12 @@ def chunk_documents(
 
 
 def atomic_write(path: Path, content: str) -> None:
+    """파일을 임시 파일에 쓴 뒤 바꿔치기해, 중간에 실패해도 반쯤 쓴 파일이 남지 않게 한다.
+
+    Args:
+        path: 출력 경로.
+        content: 쓸 내용.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
 
     temporary_name: str | None = None
@@ -260,6 +328,7 @@ def atomic_write(path: Path, content: str) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -269,6 +338,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """문서를 청크로 나눠 저장하고 보고서를 쓴다."""
     args = parse_args()
     report_path = args.output.with_suffix(".report.json")
     resolved = {args.input.resolve(), args.output.resolve(), report_path.resolve()}
