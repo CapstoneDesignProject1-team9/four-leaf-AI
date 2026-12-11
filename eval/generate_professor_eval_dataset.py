@@ -1,7 +1,7 @@
-"""Build a deterministic, reviewable professor-task evaluation set.
+"""교수자 과제 평가셋(합성 시나리오 30개)을 결정적으로 만든다.
 
-The scenarios are synthetic teaching-support requests, not evidence about real
-students. Each model receives the same instructor request and question bundle.
+시나리오는 수업 지원 요청을 합성한 것이라 실제 학생에 대한 근거가 아니다. 모든 모델이
+같은 교수자 요청과 학생 질문 묶음을 받는다.
 """
 
 from __future__ import annotations
@@ -33,6 +33,22 @@ def s(
     recommendations: list[str],
     keywords: list[str],
 ) -> dict[str, Any]:
+    """시나리오 하나를 만든다.
+
+    Args:
+        course: 과목명.
+        category: 시나리오 범주.
+        theme: 시나리오 주제.
+        task_type: 과제 유형.
+        request: 교수자 요청.
+        student_questions: 함께 주는 학생 질문 묶음.
+        findings: 기대하는 분석 결과.
+        recommendations: 기대하는 수업 제안.
+        keywords: 채점 참고 키워드.
+
+    Returns:
+        시나리오 dict.
+    """
     return {
         "course_name": course,
         "scenario_category": category,
@@ -684,6 +700,14 @@ SCENARIOS = [
 
 
 def build_dataset() -> list[dict[str, Any]]:
+    """시나리오를 검증하고 평가셋 문항으로 바꾼다.
+
+    Returns:
+        평가셋 문항 목록.
+
+    Raises:
+        ValueError: 시나리오가 30개가 아니거나, 범주가 5개×6개로 고르지 않거나, 요청이 겹칠 때.
+    """
     if len(SCENARIOS) != 30:
         raise ValueError(f"Expected 30 scenarios, found {len(SCENARIOS)}")
     category_counts = Counter(row["scenario_category"] for row in SCENARIOS)
@@ -742,6 +766,7 @@ def build_dataset() -> list[dict[str, Any]]:
 
 
 def main() -> None:
+    """평가셋을 만들어 JSON으로 저장한다."""
     parser = argparse.ArgumentParser(
         description="Generate the professor evaluation dataset (30 synthetic teaching-support scenarios)."
     )

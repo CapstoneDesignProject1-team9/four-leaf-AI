@@ -173,28 +173,53 @@ def configure_paths(test_mode: bool) -> None:
 
 
 class QAPair(BaseModel):
+    """생성한 질문-답변 한 쌍."""
+
     instruction: str = Field(description="학생이 질문하는 프롬프트")
     output: str = Field(description="AI 튜터의 상세하고 친절한 답변")
 
 
 class QADataset(BaseModel):
+    """Claude가 한 번에 돌려주는 질문-답변 목록."""
+
     pairs: list[QAPair]
 
 
 class JudgeResult(BaseModel):
+    """검수 결과 한 건(통과 여부와 이유)."""
+
     is_pass: bool = Field(alias="pass", description="통과 여부 (true/false)")
     reason: str = Field(description="판단 이유 한 줄")
 
 
 class JudgeBatchResult(BaseModel):
+    """입력과 같은 순서의 검수 결과 목록."""
+
     results: list[JudgeResult]
 
 
 class ClassifyResult(BaseModel):
+    """공지 범주 분류 결과."""
+
     category: str = Field(description="범주 이름 하나 (정해진 목록 중)")
 
 
 async def call_with_retry(chain, payload, max_retries=3):
+    """체인을 호출하고, API 과부하(429·529·503)면 기다렸다가 다시 시도한다.
+
+    크레딧이 떨어지면 진행 상황을 보존한 채 종료한다.
+
+    Args:
+        chain: LangChain 체인.
+        payload: 체인 입력.
+        max_retries: 최대 시도 횟수.
+
+    Returns:
+        체인 결과.
+
+    Raises:
+        RuntimeError: 재시도 횟수를 넘었을 때.
+    """
     for attempt in range(max_retries):
         try:
             return await chain.ainvoke(payload)
@@ -216,6 +241,7 @@ async def call_with_retry(chain, payload, max_retries=3):
 # 원본 읽기
 # ---------------------------------------------------------
 def normalize_question(text: str) -> str:
+    """중복 판정용으로 공백·기호를 지우고 소문자로 바꾼다."""
     return re.sub(r"[\s\W_]+", "", text.lower())
 
 
@@ -226,6 +252,11 @@ def get_meta(record: dict) -> dict:
 
 
 def load_exclude_ids() -> set[str]:
+    """학습 데이터에서 뺄 공지 post_id를 읽는다.
+
+    Returns:
+        post_id 집합. 파일이 없으면 빈 집합.
+    """
     if not EXCLUDE_PATH.exists():
         return set()
     with open(EXCLUDE_PATH, encoding="utf-8") as f:
@@ -233,7 +264,16 @@ def load_exclude_ids() -> set[str]:
 
 
 def load_notice_posts(exclude_ids: set[str]) -> list[dict]:
-    """공지 레코드를 post_id 단위로 합친다. (본문·첨부·OCR이 같은 공지의 레코드)"""
+    """공지 레코드를 post_id 단위로 합친다.
+
+    본문·첨부·OCR이 같은 공지의 레코드로 따로 저장돼 있어서 하나로 묶는다.
+
+    Args:
+        exclude_ids: 학습에서 뺄 post_id.
+
+    Returns:
+        post_id마다 제목·게시일·본문을 합친 공지.
+    """
     posts: dict[str, dict] = {}
     for fp in sorted(DATA_DIR.glob("**/*.jsonl")):
         if "notices" not in fp.name.lower():
@@ -293,6 +333,11 @@ def load_notice_posts(exclude_ids: set[str]) -> list[dict]:
 
 
 def load_syllabi() -> list[dict]:
+    """강의계획서 원본을 읽어 Q&A 생성 단위로 만든다.
+
+    Returns:
+        과목마다 메타데이터와 본문이 담긴 dict.
+    """
     syllabi = []
     for fp in sorted(DATA_DIR.glob("**/*.jsonl")):
         if "syllabus" not in fp.name.lower():
@@ -328,6 +373,7 @@ def load_syllabi() -> list[dict]:
 # 공지 범주 분류
 # ---------------------------------------------------------
 def load_classify_cache() -> dict[str, str]:
+    """이전에 분류한 공지 범주를 읽는다(post_id → 범주)."""
     cache: dict[str, str] = {}
     if CLASSIFY_CACHE_PATH.exists():
         with open(CLASSIFY_CACHE_PATH, encoding="utf-8") as f:
@@ -341,6 +387,14 @@ def load_classify_cache() -> dict[str, str]:
 
 
 async def classify_posts(posts: list[dict]) -> dict[str, str]:
+    """공지를 Claude(haiku)로 범주 분류하고 결과를 캐시에 덧붙인다.
+
+    Args:
+        posts: post_id 단위로 합친 공지.
+
+    Returns:
+        post_id → 범주. 캐시에 있던 것도 포함한다.
+    """
     cache = load_classify_cache()
     todo = [p for p in posts if p["post_id"] not in cache]
     logger.info(f"공지 분류: 전체 {len(posts)}개 중 새로 분류할 공지 {len(todo)}개")
@@ -400,6 +454,14 @@ async def classify_posts(posts: list[dict]) -> dict[str, str]:
 # 묶음(생성 단위) 만들기와 범주별 목표 나누기
 # ---------------------------------------------------------
 def notice_pairs(body_len: int) -> int:
+    """공지 본문 길이에 따라 만들 Q&A 수를 정한다.
+
+    Args:
+        body_len: 본문 글자 수.
+
+    Returns:
+        3~5.
+    """
     if body_len < 800:
         return 3
     if body_len < 2000:
@@ -410,6 +472,16 @@ def notice_pairs(body_len: int) -> int:
 def build_items(
     posts: list[dict], categories: dict[str, str], syllabi: list[dict]
 ) -> dict[str, list]:
+    """범주별 생성 단위(공지·강의계획서·거절 예시용 문서)를 만든다.
+
+    Args:
+        posts: 공지.
+        categories: post_id → 범주.
+        syllabi: 강의계획서.
+
+    Returns:
+        범주 → 생성 단위 목록.
+    """
     items: dict[str, list] = {c: [] for c in BUCKETS}
     for p in posts:
         cat = categories.get(p["post_id"])
@@ -526,6 +598,14 @@ def compute_quotas(capacity: dict[str, int], total: int) -> dict[str, int]:
 
 
 def source_done(cat: str) -> bool:
+    """범주의 목표량을 채웠는지 확인한다. 시험 모드면 한 번만 시도한다.
+
+    Args:
+        cat: 범주.
+
+    Returns:
+        더 만들 필요가 없으면 True.
+    """
     if TEST_MODE:
         return attempted[cat] >= 1
     return passed_counts[cat] >= quotas[cat]
@@ -535,6 +615,16 @@ def source_done(cat: str) -> bool:
 # Q&A 생성과 검수
 # ---------------------------------------------------------
 async def generate_synthetic_data_async(item: dict, category: str, num_pairs: int) -> list[dict]:
+    """문서 하나로 Claude(sonnet)가 학생 질문과 답변을 만든다.
+
+    Args:
+        item: 생성 단위(문서 본문과 종류).
+        category: 범주.
+        num_pairs: 만들 쌍 수.
+
+    Returns:
+        ``{"instruction", "output"}`` 목록.
+    """
     llm = ChatAnthropic(model="claude-sonnet-5-5", max_tokens=8192)
     parser = JsonOutputParser(pydantic_object=QADataset)
     system_prompt = """당신은 대학 학사 안내 AI 튜터를 위한 고품질 Instruction 데이터셋 생성 전문가입니다.
@@ -623,6 +713,15 @@ async def generate_abstention_async(item: dict, num_pairs: int) -> list[dict]:
 
 
 async def validate_qa_batch_async(qa_pairs: list[dict], context_text: str) -> list[dict]:
+    """만든 Q&A가 문서에 근거하는지 Claude(haiku)로 검수한다.
+
+    Args:
+        qa_pairs: 검수할 Q&A.
+        context_text: 근거 문서.
+
+    Returns:
+        통과한 Q&A.
+    """
     llm = ChatAnthropic(model="claude-haiku-5-5", max_tokens=4096)
     parser = JsonOutputParser(pydantic_object=JudgeBatchResult)
     system_prompt = """당신은 Q&A 데이터의 품질을 검증하는 엄격한 평가자입니다.
@@ -654,6 +753,15 @@ async def validate_qa_batch_async(qa_pairs: list[dict], context_text: str) -> li
 
 
 async def validate_abstention_batch_async(qa_pairs: list[dict], item: dict) -> list[dict]:
+    """거절 예시가 정말 자료에 없는 질문이고, 추측 없이 거절하는지 검수한다.
+
+    Args:
+        qa_pairs: 검수할 거절 예시.
+        item: 생성 단위. 문서 부재형이면 근거 문서와 비교한다.
+
+    Returns:
+        통과한 거절 예시.
+    """
     llm = ChatAnthropic(model="claude-haiku-5-5", max_tokens=4096)
     parser = JsonOutputParser(pydantic_object=JudgeBatchResult)
     if item["kind"] == "문서부재":
@@ -695,6 +803,15 @@ async def validate_abstention_batch_async(qa_pairs: list[dict], item: dict) -> l
 
 
 async def process_batch(item: dict, cat: str, done_keys: set) -> None:
+    """생성 단위 하나를 생성·검수하고 통과한 Q&A를 저장한다.
+
+    이미 처리한 단위나 목표를 채운 범주는 건너뛴다.
+
+    Args:
+        item: 생성 단위.
+        cat: 범주.
+        done_keys: 처리를 마친 단위 키.
+    """
     record_key = item["key"]
 
     if not TEST_MODE and record_key in done_keys:
@@ -770,6 +887,7 @@ async def process_batch(item: dict, cat: str, done_keys: set) -> None:
 
 
 def pending_items(items: dict[str, list], done_keys: set) -> dict[str, list]:
+    """범주별로 아직 처리하지 않은 생성 단위만 남긴다."""
     return {c: [i for i in items[c] if i["key"] not in done_keys] for c in BUCKETS}
 
 
@@ -817,7 +935,17 @@ def load_existing_results() -> None:
 
 
 def plan_quotas(items: dict[str, list]) -> dict[str, int]:
-    """이번 라운드에 범주별로 더 만들 개수를 계산한다. (거절 예시 먼저, 나머지를 범주별로 균등 분배)"""
+    """이번 라운드에 범주별로 더 만들 개수를 계산한다.
+
+    거절 예시 몫을 먼저 떼고, 나머지를 범주별로 고르게 나눈다. 양이 적은 범주가 못 채운 몫은
+    양이 많은 범주가 채운다.
+
+    Args:
+        items: 범주 → 생성 단위 목록.
+
+    Returns:
+        범주 → 목표 개수.
+    """
     pair_capacity = {
         c: int(sum(i["n_pairs"] for i in items[c]) * PASS_RATE_ESTIMATE) for c in BUCKETS
     }
@@ -842,6 +970,7 @@ def plan_quotas(items: dict[str, list]) -> dict[str, int]:
 
 
 async def main():
+    """범주별 목표를 정하고 Q&A 생성을 이어서 진행한다."""
     global TEST_MODE, TOTAL_TARGET, ABSTENTION_TARGET
     parser = argparse.ArgumentParser(description="학생용 합성 Q&A 생성 (공지사항 + 강의계획서)")
     parser.add_argument("--test", action="store_true", help="범주별 1묶음씩 소량 시험")

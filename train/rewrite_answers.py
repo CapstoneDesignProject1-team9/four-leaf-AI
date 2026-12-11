@@ -50,16 +50,29 @@ SYSTEM = """당신은 경북대학교 학생 질문에 답하는 학과 AI 튜�
 
 
 def _path(split: str) -> Path:
+    """split의 학습 데이터 경로."""
     return Path(f"data/rag_sft_{split}.jsonl")
 
 
 def load(split: str) -> list[dict]:
+    """학습 데이터 한 split을 읽는다.
+
+    Args:
+        split: ``train`` 또는 ``val``.
+
+    Returns:
+        JSONL 행 목록.
+    """
     with open(_path(split), encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
 
 def targets() -> list[tuple[str, int, dict]]:
-    """다시 쓸 (split, 줄 번호, 행). 거절 답변은 뺀다."""
+    """다시 쓸 답변을 고른다.
+
+    Returns:
+        (split, 줄 번호, 행). 거절 답변은 고정 문구라 뺀다.
+    """
     return [
         (split, i, row)
         for split in SPLITS
@@ -69,6 +82,14 @@ def targets() -> list[tuple[str, int, dict]]:
 
 
 def params(row: dict) -> MessageCreateParamsNonStreaming:
+    """답변 하나를 다시 쓰는 Claude 요청을 만든다.
+
+    Args:
+        row: 학습 데이터 행.
+
+    Returns:
+        Messages API 요청 인자.
+    """
     prompt = row["prompt"][0]["content"]
     answer = row["completion"][0]["content"]
     return MessageCreateParamsNonStreaming(
@@ -91,7 +112,15 @@ _URL = re.compile(r"https?://[^\s)]+")
 
 
 def problems(rewritten: str, row: dict) -> list[str]:
-    """새로 만든 숫자·URL이 있거나 형식이 깨졌으면 이유를 돌려준다(빈 목록이면 통과)."""
+    """다시 쓴 답변이 원래 사실을 바꿨거나 형식이 깨졌는지 검사한다.
+
+    Args:
+        rewritten: 다시 쓴 답변.
+        row: 원래 학습 데이터 행(프롬프트의 검색 자료 포함).
+
+    Returns:
+        문제 목록(새 숫자·새 URL·출처 줄 없음·마크다운). 비어 있으면 통과.
+    """
     source = row["prompt"][0]["content"] + row["completion"][0]["content"]
     found = []
     new_numbers = set(_NUMBER.findall(rewritten)) - set(_NUMBER.findall(source))
@@ -108,12 +137,18 @@ def problems(rewritten: str, row: dict) -> list[str]:
 
 
 def _text(message: anthropic.types.Message) -> str | None:
+    """응답이 끝까지 생성됐으면 본문, 아니면 None."""
     if message.stop_reason != "end_turn":
         return None
     return "".join(b.text for b in message.content if b.type == "text").strip() or None
 
 
 def sample(n: int) -> None:
+    """동기 호출로 몇 개만 다시 써서 원래 답과 나란히 출력한다.
+
+    Args:
+        n: 미리 볼 개수.
+    """
     client = anthropic.Anthropic()
     for split, i, row in targets()[:n]:
         text = _text(client.messages.create(**params(row)))
@@ -123,6 +158,7 @@ def sample(n: int) -> None:
 
 
 def submit() -> None:
+    """다시 쓸 답변 전체를 Message Batches로 제출하고 배치 ID를 파일에 남긴다."""
     items = targets()
     batch = anthropic.Anthropic().messages.batches.create(
         requests=[Request(custom_id=f"{s}-{i}", params=params(row)) for s, i, row in items]
@@ -132,6 +168,11 @@ def submit() -> None:
 
 
 def collect() -> None:
+    """끝난 배치 결과를 받아 학습 데이터에 반영한다.
+
+    Raises:
+        SystemExit: 배치가 아직 처리 중일 때.
+    """
     client = anthropic.Anthropic()
     batch = client.messages.batches.retrieve(BATCH_ID_FILE.read_text().strip())
     if batch.processing_status != "ended":
@@ -143,6 +184,11 @@ def collect() -> None:
 
 
 def export(path: str) -> None:
+    """API 없이 직접 다시 쓸 수 있게 질문·원래 답변·출처를 뽑는다.
+
+    Args:
+        path: 출력 JSONL 경로.
+    """
     with open(path, "w", encoding="utf-8") as f:
         for split, i, row in targets():
             item = {
@@ -155,6 +201,11 @@ def export(path: str) -> None:
 
 
 def apply(paths: list[str]) -> None:
+    """직접 다시 쓴 답변(``{"id", "text"}`` JSONL)을 검사해 반영한다.
+
+    Args:
+        paths: 다시 쓴 답변 파일들.
+    """
     items = []
     for path in paths:
         with open(path, encoding="utf-8") as f:
@@ -200,6 +251,7 @@ def _apply(results) -> None:
 
 
 def main() -> None:
+    """명령(sample, submit, collect, export, apply)을 실행한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument("command", choices=["sample", "submit", "collect", "export", "apply"])
     ap.add_argument("files", nargs="*")

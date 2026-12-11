@@ -63,6 +63,14 @@ SYLLABUS_SECTION_NAMES = {
 
 
 def normalize_text(value: object) -> str:
+    """유니코드(NFC)·줄바꿈·공백을 정리하고 제어 문자를 지운다.
+
+    Args:
+        value: 원문. None이면 빈 문자열로 본다.
+
+    Returns:
+        정리한 문자열. 빈 줄은 최대 한 줄만 남긴다.
+    """
     text = unicodedata.normalize("NFC", str(value or ""))
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u00a0", " ").replace("\ufeff", "").replace("\u200b", "")
@@ -81,6 +89,14 @@ def text_value(value: object) -> str:
 
 
 def normalize_semester(value: str) -> str:
+    """영문 학기 표기를 한국어 학기 이름으로 바꾼다.
+
+    Args:
+        value: 학기 표기.
+
+    Returns:
+        예: ``"1st semester"`` → ``"1학기"``. 모르는 표기는 그대로.
+    """
     semester = normalize_text(value)
     english_terms = {
         "1st semester": "1학기",
@@ -94,10 +110,26 @@ def normalize_semester(value: str) -> str:
 
 
 def digest(value: str) -> str:
+    """문자열의 SHA-256 해시를 구한다.
+
+    Args:
+        value: 원문.
+
+    Returns:
+        16진수 해시.
+    """
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def course_key(item: dict[str, Any]) -> tuple[str, str, str] | None:
+    """중복 판정용 강좌 키를 만든다.
+
+    Args:
+        item: 강의계획서 레코드.
+
+    Returns:
+        (연도, 학기, 강좌번호). 강좌번호가 없으면 None.
+    """
     code = text_value(item.get("course_code")).upper()
     if not code:
         return None
@@ -153,6 +185,16 @@ def course_text(item: dict[str, Any]) -> str:
 
 
 def load_documents(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """강의계획서 JSONL을 청커 입력 형식의 문서로 바꾼다.
+
+    같은 강좌가 여러 번 있으면 마지막 레코드만 쓴다.
+
+    Args:
+        path: 강의계획서 원본 JSONL.
+
+    Returns:
+        (문서 목록, 건수·제외 사유 보고서).
+    """
     courses: dict[tuple[str, str, str], tuple[int, dict[str, Any]]] = {}
     duplicate_records = 0
     skipped: list[dict[str, Any]] = []
@@ -246,6 +288,16 @@ def load_documents(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 
 def write_output(path: Path, content: str, overwrite: bool) -> None:
+    """파일을 원자적으로 쓴다. 이미 있으면 ``overwrite``일 때만 바꾼다.
+
+    Args:
+        path: 출력 경로.
+        content: 쓸 내용.
+        overwrite: 기존 파일을 바꿀지.
+
+    Raises:
+        FileExistsError: 파일이 있는데 ``overwrite``가 False일 때.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and not overwrite:
         raise FileExistsError(f"출력 파일이 이미 있습니다: {path} (--overwrite로 교체)")
@@ -270,6 +322,7 @@ def write_output(path: Path, content: str, overwrite: bool) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -278,6 +331,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """강의계획서를 문서 JSONL로 바꿔 저장하고 보고서를 쓴다."""
     args = parse_args()
     report_path = args.output.with_suffix(".report.json")
     resolved = {args.input.resolve(), args.output.resolve(), report_path.resolve()}

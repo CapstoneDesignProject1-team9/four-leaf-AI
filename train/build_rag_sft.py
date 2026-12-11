@@ -49,19 +49,51 @@ ABSTAIN = "자료없음"  # generate_qa_student.py의 거절 범주
 
 @dataclass
 class Item:
+    """학습 예시 하나로 만들 질문·답과 정답 문서 조건.
+
+    Attributes:
+        question: 학생 질문.
+        answer: 정답 답변.
+        mode: ``qa``(정답 포함 p_oracle, 나머지는 거절), ``abstain_doc``(정답 문서를 넣고 답은 그대로),
+            ``out_of_scope``(실제 검색 자료만 넣고 거절).
+        collection: 정답 문서가 있는 컬렉션(``notice`` 또는 ``syllabi``). 범위 밖 질문이면 None.
+        where: 정답 문서를 찾는 메타데이터 조건(예: ``{"url": ...}``).
+    """
+
     question: str
     answer: str
-    mode: str  # qa: 80/20 정답 포함·거절, abstain_doc: 정답 문서 포함·답 그대로, out_of_scope: 검색 자료만
-    collection: str | None = None  # notice | syllabi
-    where: dict | None = None  # 정답 문서 조건
+    mode: str
+    collection: str | None = None
+    where: dict | None = None
 
 
 def normalize(text: str) -> str:
+    """중복 판정용으로 공백·기호를 지우고 소문자로 바꾼다.
+
+    Args:
+        text: 원문.
+
+    Returns:
+        비교용 문자열.
+    """
     return re.sub(r"[\s\W_]+", "", text.lower())
 
 
 def load_pairs(qa_path: str, sources_path: str) -> list[Item]:
-    """공지 QA. sources 파일은 공지별 n_pairs 순서로 QA 파일과 줄이 맞는다."""
+    """공지 QA 파일을 읽어 학습 항목으로 만든다.
+
+    sources 파일은 공지마다 ``n_pairs``개씩 QA 파일과 같은 순서로 줄이 맞는다.
+
+    Args:
+        qa_path: ``{"instruction", "output"}`` JSONL.
+        sources_path: ``{"url", "n_pairs"}`` JSONL.
+
+    Returns:
+        정답 공지 URL이 붙은 항목.
+
+    Raises:
+        ValueError: QA 줄 수와 sources의 n_pairs 합이 다를 때.
+    """
     with open(qa_path, encoding="utf-8") as f:
         qa = [json.loads(line) for line in f if line.strip()]
     with open(sources_path, encoding="utf-8") as f:
@@ -76,7 +108,15 @@ def load_pairs(qa_path: str, sources_path: str) -> list[Item]:
 
 
 def load_generated(path: str, url_by_wr_id: dict[str, str]) -> tuple[list[Item], int]:
-    """generate_qa_student.py 결과. 정답 문서를 찾을 수 없는 줄 수도 함께 돌려준다."""
+    """``scripts/generate_qa_student.py`` 결과를 학습 항목으로 만든다.
+
+    Args:
+        path: 생성 QA JSONL.
+        url_by_wr_id: 공지 게시글 번호 → URL (``notice_urls_by_wr_id`` 결과).
+
+    Returns:
+        (항목, 정답 문서를 찾지 못해 뺀 줄 수).
+    """
     items, unmatched = [], 0
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -105,7 +145,11 @@ def load_generated(path: str, url_by_wr_id: dict[str, str]) -> tuple[list[Item],
 
 
 def notice_urls_by_wr_id() -> dict[str, str]:
-    """공지 원본 post_id(게시판 wr_id) → 벡터 DB의 URL. 게시판끼리 번호가 겹치면 뺀다."""
+    """공지 게시글 번호(wr_id)로 벡터 DB의 URL을 찾는 표를 만든다.
+
+    Returns:
+        wr_id → URL. 여러 게시판에서 번호가 겹치는 wr_id는 뺀다.
+    """
     notice, _, _ = rag_chain._ready()
     found: dict[str, set[str]] = {}
     for meta in notice.get(include=["metadatas"])["metadatas"]:
@@ -123,7 +167,20 @@ def make_example(
     rng: random.Random,
     top_k: int,
 ) -> tuple[list[Document], str]:
-    """검색 자료와 정답 문서로 학습용 (자료 목록, 정답 출력)을 만든다."""
+    """검색 자료와 정답 문서로 학습 입력 자료와 정답 출력을 만든다.
+
+    Args:
+        answer: 정답 답변.
+        retrieved: 서빙과 같은 방식으로 검색한 자료.
+        gold: 정답 문서 청크.
+        gold_key: 정답 문서의 ``source_key``.
+        with_oracle: 정답 문서를 넣을지. False면 방해 자료만 넣고 거절을 가르친다.
+        rng: 자료 순서를 섞을 난수 생성기.
+        top_k: 넣을 자료 수.
+
+    Returns:
+        (프롬프트에 넣을 자료, 정답 출력).
+    """
     distractors = [d for d in retrieved if rag_chain.source_key(d) != gold_key]
     if not with_oracle:
         return distractors[:top_k], REFUSAL
@@ -164,14 +221,31 @@ _HAEYO = [
 
 
 def to_haeyo(text: str) -> str:
+    """합니다체를 해요체로 바꿔 서빙 챗봇 말투와 맞춘다.
+
+    Args:
+        text: 답변.
+
+    Returns:
+        해요체 답변. 목록에 없는 어미는 그대로 둔다.
+    """
     for formal, polite in _HAEYO:
         text = text.replace(formal, polite)
     return re.sub(r"(.)입니다", _ida, text)
 
 
 def with_source(answer: str, gold: Document) -> str:
-    """해요체로 맞추고 굵은 글씨를 지운 뒤, 서빙 지침('사용한 자료의 제목과 URL')대로
-    끝에 출처 줄을 붙인다. 출처 줄의 공지 제목은 바꾸지 않는다."""
+    """답변을 다듬고 끝에 정답 문서 출처 줄을 붙인다.
+
+    서빙 지침('사용한 자료의 제목과 URL')과 맞추려는 것이다. 이미 '참고:' 줄이 있으면 붙이지 않는다.
+
+    Args:
+        answer: 정답 답변.
+        gold: 정답 문서 청크.
+
+    Returns:
+        해요체로 바꾸고 굵은 글씨를 지운 답변.
+    """
     answer = to_haeyo(answer.replace("**", "").strip())
     if "참고:" in answer:
         return answer
@@ -181,12 +255,20 @@ def with_source(answer: str, gold: Document) -> str:
 def serving_question(
     question: str, gold_term: Term | None, today: date | None = None
 ) -> tuple[str, Term, bool] | None:
-    """서빙에서 이 질문이 정답 문서에 닿는 모습으로 (질문, 기준 학기, 학기 명시 여부)를 만든다.
+    """서빙에서 이 질문이 정답 문서에 닿는 모습으로 질문을 만든다.
 
-    - 질문에 학기가 있으면 그대로. 정답 문서와 학기가 어긋나면 None(학습에서 뺀다).
-    - 학기가 없는데 정답 문서가 특정 학기 문서면, 서빙에서는 학기를 되물은 뒤
-      학생 답을 합친 질문('… 2025학년도 1학기')으로 답하므로 그 모습으로 만든다.
-    - 둘 다 아니거나 정답 문서가 현재 학기 문서면 현재 학기 기준 그대로.
+    - 질문에 학기가 있으면 그대로 쓴다. 정답 문서와 학기가 어긋나면 학습에서 뺀다.
+    - 학기가 없는데 정답 문서가 지난 학기 문서면, 서빙에서는 학기를 되물은 뒤 학생 답을 합친
+      질문('… 2025학년도 1학기')으로 답하므로 그 모습으로 만든다.
+    - 그 밖에는 현재 학기 기준으로 그대로 쓴다.
+
+    Args:
+        question: 원래 질문.
+        gold_term: 정답 문서의 학기.
+        today: 현재 학기를 정할 날짜. 없으면 오늘.
+
+    Returns:
+        (질문, 기준 학기, 학기 명시 여부). 학습에서 뺄 질문이면 None.
     """
     asked = parse_question(question, today)
     if asked is not None:
@@ -201,6 +283,7 @@ def serving_question(
 
 
 def _gold(vector: list[float], collection: str, where: dict) -> list[Document]:
+    """정답 문서 조건에 맞는 청크를 질문과 가까운 순으로 최대 MAX_GOLD개 가져온다."""
     notice, syllabi, _ = rag_chain._ready()
     target = notice if collection == "notice" else syllabi
     if target is None:
@@ -221,8 +304,11 @@ def _gold(vector: list[float], collection: str, where: dict) -> list[Document]:
 def _distractors(
     question: str, target: Term, explicit: bool, gold_key: str
 ) -> tuple[list[Document], bool]:
-    """서빙과 같은 후보 검색·분반·학기 필터를 거친 top_k에서 정답 문서만 뺀 자료와,
-    서빙에서 정답 문서가 top_k에 들었는지."""
+    """서빙과 같은 검색·분반·학기 필터를 거친 자료에서 정답 문서를 뺀 방해 자료를 만든다.
+
+    Returns:
+        (방해 자료 top_k, 서빙에서 정답 문서가 top_k에 들었는지).
+    """
     candidates = rag_chain.gather_candidates(question, target, explicit)
     candidates, _ = rag_chain.pick_section(candidates, question)
     served = rag_chain.filter_by_term(candidates, target, explicit).documents
@@ -232,11 +318,29 @@ def _distractors(
 
 
 def is_val(key: str, ratio: float) -> bool:
-    """같은 문서에서 나온 질문은 같은 쪽에 두고, 입력이 늘어도 기존 분할이 바뀌지 않게 해시로 나눈다."""
+    """학습·검증 분할을 정한다.
+
+    같은 문서에서 나온 질문은 같은 쪽에 두고, 입력이 늘어도 기존 분할이 바뀌지 않게 해시로 나눈다.
+
+    Args:
+        key: 묶음 키(정답 문서 키 또는 질문).
+        ratio: 검증 비율.
+
+    Returns:
+        검증 세트에 넣을지.
+    """
     return int(hashlib.md5(key.encode()).hexdigest(), 16) % 1000 < ratio * 1000
 
 
 def load_rewrites(path: str) -> dict[str, str]:
+    """챗봇 말투로 다시 쓴 답변을 읽는다.
+
+    Args:
+        path: ``{"question", "answer"}`` JSONL. 없으면 빈 표.
+
+    Returns:
+        질문 → 다시 쓴 답변.
+    """
     if not Path(path).exists():
         return {}
     with open(path, encoding="utf-8") as f:
@@ -244,6 +348,7 @@ def load_rewrites(path: str) -> dict[str, str]:
 
 
 def main() -> None:
+    """학습 데이터를 만들어 ``{out_prefix}_train.jsonl``, ``{out_prefix}_val.jsonl``로 저장한다."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--qa", default="data/notice_qa_dataset.jsonl")
     ap.add_argument("--sources", default="data/notice_qa_dataset.sources.jsonl")

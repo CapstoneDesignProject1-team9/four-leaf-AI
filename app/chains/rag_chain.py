@@ -1,4 +1,11 @@
-"""BGE-M3 공지·강의계획서 통합 코사인 검색과 vLLM 답변 생성."""
+"""공지·강의계획서 하이브리드 검색과 vLLM 답변 생성.
+
+흐름:
+    1. 질문에서 기준 학기를 정한다(없으면 현재 학기).
+    2. BGE-M3 벡터 검색과 BM25 키워드 검색 결과를 순위 융합(RRF)으로 합친다.
+    3. 기준 학기와 다른 학기 자료를 거르고, 자료당 청크 수를 제한해 top_k를 고른다.
+    4. 검색 자료를 프롬프트에 넣어 vLLM(Llama 3.1 8B + LoRA)으로 답한다.
+"""
 
 from __future__ import annotations
 
@@ -23,19 +30,43 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# 학기가 다른 자료를 걸러내도 top_k가 남도록 컬렉션마다 top_k의 몇 배를 본다.
+CANDIDATE_FACTOR = 4
+# 기준 학기 자료가 빠진 다른 학기 자료보다 이만큼(cosine 거리)까지 멀어도 같은 주제로 본다.
+RELEVANCE_MARGIN = 0.05
+# 오래된 연도 공지를 몇 칸 뒤로 미룰지. 질문과 아주 가까운 옛 공지(그 주제의 유일한 공지)는 top_k에 남는다.
+STALE_RANK_SHIFT = 3
+# top_k 안에서 한 공지·강의계획서가 차지할 수 있는 청크 수.
+MAX_CHUNKS_PER_SOURCE = 2
+EMBEDDING_DIMENSION = 1024
+# 학습 데이터(train/build_rag_sft.py)의 거절 답변. LoRA가 이 문장으로 답했는지 확인할 때 쓴다.
+REFUSAL_MARKER = "자료에서는 해당 내용을 찾지 못했어요"
+ANSWER_INSTRUCTIONS = (
+    "공지와 강의계획서 중 질문에 가장 직접 관련된 내용으로 먼저 답하세요. 자료에 없는 내용은 추측하지 마세요. "
+    "자료 내용을 통째로 나열하지 말고, 질문에 맞춰 핵심만 설명하세요. 사용한 자료의 제목과 URL을 확인할 수 있게 하세요."
+)
+
+# (컬렉션, 청크 id, 본문, 메타데이터)
+LexicalDoc = tuple[Any, str, str, dict]
+
 _notice_collection: Any | None = None
 _syllabi_collection: Any | None = None
-_embedder: Any | None = None
-_lexical: tuple[Bm25Index, list[tuple[Any, str, str, dict]]] | None = (
-    None  # 색인, (컬렉션, id, 본문, 메타)
-)
+_embedder: BgeM3Embedder | None = None
+_lexical: tuple[Bm25Index, list[LexicalDoc]] | None = None
 
 
 class BgeM3Embedder:
+    """고정한 리비전의 BGE-M3로 질문을 임베딩한다. 처음 쓸 때 모델을 불러온다."""
+
     def __init__(self) -> None:
         self.model: SentenceTransformer | None = None
 
     def load(self) -> None:
+        """모델을 메모리에 올린다. 캐시에 가중치가 없으면 한 번 내려받는다.
+
+        Raises:
+            RuntimeError: 불러온 모델의 임베딩 차원이 벡터 DB와 다를 때.
+        """
         if self.model:
             return
         snapshot = (
@@ -46,8 +77,6 @@ class BgeM3Embedder:
         )
         # 폴더만 있고 가중치가 없으면(다운로드가 중간에 끊긴 경우) 이어서 받는다.
         if not (snapshot / "pytorch_model.bin").is_file():
-            # Download the pinned public model once into the persistent cache volume.
-            # Subsequent container starts reuse this snapshot without another download.
             from huggingface_hub import snapshot_download
 
             snapshot = Path(
@@ -69,29 +98,77 @@ class BgeM3Embedder:
             local_files_only=True,
             trust_remote_code=False,
         )
-        if self.model.get_sentence_embedding_dimension() != 1024:
+        if self.model.get_sentence_embedding_dimension() != EMBEDDING_DIMENSION:
             raise RuntimeError("BGE-M3 임베딩 차원이 1024가 아닙니다.")
 
     def embed_query(self, query: str) -> list[float]:
+        """질문 하나를 정규화된 벡터로 바꾼다.
+
+        Args:
+            query: 질문 문장.
+
+        Returns:
+            길이 1로 정규화한 1024차원 벡터.
+
+        Raises:
+            ValueError: 질문이 모델 입력 길이를 넘을 때. 잘라서 임베딩하면 뜻이 바뀌므로 막는다.
+        """
         self.load()
         assert self.model is not None
-        if (
-            len(self.model.tokenizer(query, truncation=False)["input_ids"])
-            > self.model.max_seq_length
-        ):
+        tokens = self.model.tokenizer(query, truncation=False)["input_ids"]
+        if len(tokens) > self.model.max_seq_length:
             raise ValueError("질문이 BGE-M3 입력 길이를 초과했습니다.")
         return self.model.encode(
             [query], normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
         )[0].tolist()
 
 
+@dataclass
+class Retrieval:
+    """학기 필터까지 거친 검색 결과와, 되묻기·안내 문구를 정하는 데 필요한 정보.
+
+    Attributes:
+        documents: 답변 근거로 쓸 top_k 청크.
+        target: 답변 기준 학기.
+        explicit: 질문에 학기가 있었는지.
+        other_terms: 걸러낸 다른 학기(검색 순위 순).
+        displaced: 거르지 않았다면 top_k에 들었을 다른 학기 자료가 있었는지.
+        has_target: 같은 주제의 기준 학기 자료가 남았는지.
+        top_excluded: 가장 관련 높은 자료가 다른 학기라 빠졌는지.
+        section_options: 분반을 되물을 때의 선택지.
+    """
+
+    documents: list[Document]
+    target: Term
+    explicit: bool
+    other_terms: list[Term] = field(default_factory=list)
+    displaced: bool = False
+    has_target: bool = False
+    top_excluded: bool = False
+    section_options: list[str] = field(default_factory=list)
+
+    @property
+    def note(self) -> str | None:
+        """답변 앞에 붙일 기준 학기 안내.
+
+        학생이 학기를 말하지 않았는데 다른 학기 자료를 실제로 밀어냈을 때만 만든다.
+        """
+        if self.explicit or not (self.displaced and self.has_target):
+            return None
+        return f"{self.target.label()} 기준으로 안내드려요. 다른 학기가 궁금하면 말씀해 주세요."
+
+
+# ── 벡터 DB 준비 ──────────────────────────────────────────
+
+
 def _validate(collection: Any, corpus_name: str) -> None:
+    """컬렉션이 지금 임베딩 모델로 끝까지 색인됐는지 메타데이터로 확인한다."""
     metadata = collection.metadata or {}
     expected = {
         "schema_version": 1,
         "embedding_model": settings.EMBEDDING_MODEL_NAME,
         "model_revision": settings.EMBEDDING_MODEL_REVISION,
-        "dimension": 1024,
+        "dimension": EMBEDDING_DIMENSION,
         "normalized": True,
         "distance_metric": "cosine",
         "index_state": "ready",
@@ -105,6 +182,7 @@ def _validate(collection: Any, corpus_name: str) -> None:
 
 
 def _open_collection(db_path: Path, collection_name: str, corpus_name: str) -> Any:
+    """ChromaDB 컬렉션을 열고 검증한다."""
     client = chromadb.PersistentClient(
         path=str(db_path), settings=Settings(anonymized_telemetry=False)
     )
@@ -118,6 +196,13 @@ def _open_collection(db_path: Path, collection_name: str, corpus_name: str) -> A
 
 
 async def init_vectorstore() -> None:
+    """공지·강의계획서 컬렉션, 임베딩 모델, BM25 색인을 준비한다. 서버 시작 시 한 번 부른다.
+
+    강의계획서 벡터 DB가 없으면 경고만 남기고 공지만 검색한다.
+
+    Raises:
+        RuntimeError: 공지 벡터 DB가 없거나 색인 설정이 맞지 않을 때.
+    """
     global _notice_collection, _syllabi_collection, _embedder, _lexical
     notice_db_path = Path(settings.CHROMA_PERSIST_DIR)
     if not notice_db_path.is_dir():
@@ -134,13 +219,13 @@ async def init_vectorstore() -> None:
         )
     else:
         logger.warning(
-            "강의계획서 벡터 DB가 아직 없습니다: %s. 공지 자료만 검색합니다.",
-            syllabi_db_path,
+            "강의계획서 벡터 DB가 아직 없습니다: %s. 공지 자료만 검색합니다.", syllabi_db_path
         )
 
     embedder = BgeM3Embedder()
     embedder.load()
     lexical = _build_lexical([c for c in (notice_collection, syllabi_collection) if c is not None])
+    # 모두 준비된 뒤에 한꺼번에 바꿔, 중간에 실패해도 반쯤 초기화된 상태가 남지 않게 한다.
     _notice_collection, _syllabi_collection, _embedder, _lexical = (
         notice_collection,
         syllabi_collection,
@@ -149,8 +234,9 @@ async def init_vectorstore() -> None:
     )
 
 
-def _build_lexical(collections: list[Any]) -> tuple[Bm25Index, list[tuple[Any, str, str, dict]]]:
-    docs: list[tuple[Any, str, str, dict]] = []
+def _build_lexical(collections: list[Any]) -> tuple[Bm25Index, list[LexicalDoc]]:
+    """활성 청크 전체로 BM25 색인을 만든다."""
+    docs: list[LexicalDoc] = []
     for collection in collections:
         got = collection.get(where={"active": True}, include=["documents", "metadatas"])
         docs.extend(
@@ -162,12 +248,17 @@ def _build_lexical(collections: list[Any]) -> tuple[Bm25Index, list[tuple[Any, s
 
 
 def _ready() -> tuple[Any, Any | None, BgeM3Embedder]:
+    """초기화된 (공지 컬렉션, 강의계획서 컬렉션, 임베딩 모델)을 돌려준다."""
     if _notice_collection is None or _embedder is None:
         raise RuntimeError("RAG가 초기화되지 않았습니다.")
     return _notice_collection, _syllabi_collection, _embedder
 
 
+# ── 후보 검색 ─────────────────────────────────────────────
+
+
 def _search_collection(collection: Any, vector: list[float], top_k: int) -> list[Document]:
+    """컬렉션 하나에서 활성 청크를 cosine 거리순으로 검색한다."""
     result = collection.query(
         query_embeddings=[vector],
         n_results=min(top_k, int(collection.metadata["active_chunks"])),
@@ -182,71 +273,17 @@ def _search_collection(collection: Any, vector: list[float], top_k: int) -> list
     ]
 
 
-# 학기가 다른 자료를 걸러내도 top_k가 남도록 컬렉션마다 top_k의 몇 배를 본다.
-CANDIDATE_FACTOR = 4
-# 기준 학기 자료가 빠진 다른 학기 자료보다 이만큼(cosine 거리)까지 멀어도 같은 주제로 본다.
-RELEVANCE_MARGIN = 0.05
-# 오래된 연도 공지를 몇 칸 뒤로 미룰지. 질문과 아주 가까운 옛 공지(그 주제의 유일한 공지)는 top_k에 남는다.
-STALE_RANK_SHIFT = 3
-MAX_TERM_OPTIONS = 3
-MAX_CHUNKS_PER_SOURCE = (
-    2  # top_k 안에서 한 공지·강의계획서가 차지할 수 있는 청크 수  # 되물을 때 보여줄 학기 수
-)
-
-
-@dataclass
-class Retrieval:
-    documents: list[Document]
-    target: Term  # 답변 기준 학기
-    explicit: bool  # 질문에 학기가 있었는지
-    other_terms: list[Term] = field(default_factory=list)  # 걸러낸 다른 학기(검색 순위 순)
-    displaced: bool = False  # 거르지 않았다면 top_k에 들었을 다른 학기 자료가 있었는지
-    has_target: bool = False  # 같은 주제의 기준 학기 자료가 남았는지
-    top_excluded: bool = False  # 가장 관련 높은 자료가 다른 학기라 빠졌는지
-    section_options: list[str] = field(default_factory=list)  # 분반을 되물을 때의 선택지
-
-    @property
-    def note(self) -> str | None:
-        """학기를 말하지 않았고 다른 학기 자료를 실제로 밀어냈다면 기준 학기를 밝힌다."""
-        if self.explicit or not (self.displaced and self.has_target):
-            return None
-        return f"{self.target.label()} 기준으로 안내드려요. 다른 학기가 궁금하면 말씀해 주세요."
-
-
-def doc_term(doc: Document) -> Term | None:
-    md = doc.metadata
-    if md.get("source_type") == "syllabus":
-        return parse_title(f"{md.get('year', '')} {md.get('semester', '')}")
-    return parse_title(str(md.get("title", "")))
-
-
-def _excluded(term: Term | None, target: Term, explicit: bool) -> bool:
-    """학기가 명시된 자료는 기준 학기와 다르면 뺀다. 연도만 있는 자료(교육과정 등)는
-    질문이 연도를 콕 집었을 때만 연도로 거른다."""
-    if term is None:
-        return False
-    if term.season is None:
-        return explicit and term.year != target.year
-    return not target.matches(term)
-
-
-def _stale(term: Term | None, target: Term, explicit: bool) -> bool:
-    """연도만 있고 기준 연도보다 오래된 자료. 그 주제의 최신 공지일 수도 있어 빼지 않고 순위만 미룬다."""
-    return not explicit and term is not None and term.season is None and term.year < target.year
-
-
-def _demote_stale(candidates: list[Document], target: Term, explicit: bool) -> list[Document]:
-    """제목의 45%가 연도만 있어 몇 년 전 공지가 최신 질문의 top_k를 채우던 것을 막는다."""
-    keyed = []
-    for rank, doc in enumerate(candidates):
-        stale = _stale(doc_term(doc), target, explicit)
-        # 같은 자리를 다투면 최신 자료가 앞선다.
-        keyed.append((rank + STALE_RANK_SHIFT * stale, stale, rank, doc))
-    return [doc for *_, doc in sorted(keyed, key=lambda k: k[:3])]
-
-
 def search_candidates(vector: list[float]) -> list[Document]:
-    """두 컬렉션에서 학기 필터 전 후보를 cosine 거리순으로 가져온다."""
+    """두 컬렉션에서 학기 필터 전 후보를 가져온다.
+
+    두 컬렉션은 같은 BGE-M3(정규화) 임베딩과 cosine 공간을 쓰므로 거리를 그대로 비교한다.
+
+    Args:
+        vector: 질문 임베딩.
+
+    Returns:
+        cosine 거리순 후보. 메타데이터에 ``distance``가 붙는다.
+    """
     notice_collection, syllabi_collection, _ = _ready()
     n = settings.RAG_TOP_K * CANDIDATE_FACTOR
     candidates = _search_collection(notice_collection, vector, n)
@@ -257,7 +294,14 @@ def search_candidates(vector: list[float]) -> list[Document]:
 
 
 def merge_candidates(*lists: list[Document]) -> list[Document]:
-    """같은 청크는 더 가까운 거리 하나만 남기고 거리순으로 합친다."""
+    """여러 검색 결과를 합친다.
+
+    Args:
+        *lists: 메타데이터에 ``distance``가 있는 검색 결과들.
+
+    Returns:
+        같은 청크는 더 가까운 거리 하나만 남긴, 거리순 목록.
+    """
     best: dict[str, Document] = {}
     for doc in (d for docs in lists for d in docs):
         key = doc.page_content
@@ -266,12 +310,40 @@ def merge_candidates(*lists: list[Document]) -> list[Document]:
     return sorted(best.values(), key=lambda d: d.metadata["distance"])
 
 
-def gather_candidates(question: str, target: Term, explicit: bool) -> list[Document]:
-    """벡터 검색과 키워드(BM25) 검색 결과를 순위 융합(RRF)으로 합친다.
+def fuse_rankings(*rankings: list[Document], k: int = 60) -> list[Document]:
+    """여러 순위를 Reciprocal Rank Fusion으로 합친다.
 
-    - 학기를 말하지 않은 질문은 기준 학기를 붙여 한 번 더 벡터 검색한다. 수강신청처럼 학기마다
-      비슷한 공지가 수십 개면 최신 학기 공지가 후보에 들지 못하기 때문이다.
-    - 키워드 검색은 공지 제목·과목명이 그대로 겹치는 자료를 보완한다.
+    Args:
+        *rankings: 순위대로 정렬된 검색 결과들.
+        k: RRF 상수. 클수록 상위 순위의 가중치 차이가 줄어든다.
+
+    Returns:
+        RRF 점수 내림차순 목록. 같은 청크는 거리가 가까운 쪽 메타데이터를 쓴다.
+    """
+    score: dict[str, float] = {}
+    docs: dict[str, Document] = {}
+    for ranking in rankings:
+        for rank, doc in enumerate(ranking):
+            key = doc.page_content
+            score[key] = score.get(key, 0.0) + 1 / (k + rank)
+            if key not in docs or doc.metadata["distance"] < docs[key].metadata["distance"]:
+                docs[key] = doc
+    return sorted(docs.values(), key=lambda d: -score[d.page_content])
+
+
+def gather_candidates(question: str, target: Term, explicit: bool) -> list[Document]:
+    """벡터 검색과 키워드(BM25) 검색 결과를 RRF로 합친다.
+
+    학기를 말하지 않은 질문은 기준 학기를 붙여 한 번 더 벡터 검색한다. 수강신청처럼 학기마다
+    비슷한 공지가 수십 개면 최신 학기 공지가 후보에 들지 못하기 때문이다.
+
+    Args:
+        question: 학생 질문.
+        target: 기준 학기.
+        explicit: 질문에 학기가 있었는지.
+
+    Returns:
+        학기 필터 전 후보(RRF 순).
     """
     _, _, embedder = _ready()
     vector = embedder.embed_query(question)
@@ -311,39 +383,141 @@ def _lexical_candidates(
     ]
 
 
-def fuse_rankings(*rankings: list[Document], k: int = 60) -> list[Document]:
-    """Reciprocal Rank Fusion. 같은 청크는 거리가 가까운 쪽 메타데이터를 쓴다."""
-    score: dict[str, float] = {}
-    docs: dict[str, Document] = {}
-    for ranking in rankings:
-        for rank, doc in enumerate(ranking):
-            key = doc.page_content
-            score[key] = score.get(key, 0.0) + 1 / (k + rank)
-            if key not in docs or doc.metadata["distance"] < docs[key].metadata["distance"]:
-                docs[key] = doc
-    return sorted(docs.values(), key=lambda d: -score[d.page_content])
+# ── 학기 필터와 분반 ──────────────────────────────────────
 
 
-def retrieve(question: str, today: date | None = None) -> Retrieval:
-    """공지·강의계획서 두 컬렉션을 함께 검색하고 기준 학기와 다른 학기 자료를 거른다.
+def doc_term(doc: Document) -> Term | None:
+    """검색 자료가 다루는 학기를 읽는다.
 
-    두 컬렉션은 같은 BGE-M3(정규화) 임베딩과 cosine 공간을 쓰므로 거리를 그대로 비교할 수 있다.
-    기준 학기는 질문에 학기가 있으면 그 학기, 없으면 현재 학기다.
+    Args:
+        doc: 공지 또는 강의계획서 청크.
+
+    Returns:
+        강의계획서는 개설 학기, 공지는 제목에서 읽은 학기. 시기 무관 자료는 None.
     """
-    asked = parse_question(question, today)
-    target = asked or current_term(today)
-    candidates = gather_candidates(question, target, asked is not None)
-    candidates, section_options = pick_section(candidates, question)
-    retrieval = filter_by_term(candidates, target, asked is not None)
-    retrieval.section_options = section_options
-    return retrieval
+    md = doc.metadata
+    if md.get("source_type") == "syllabus":
+        return parse_title(f"{md.get('year', '')} {md.get('semester', '')}")
+    return parse_title(str(md.get("title", "")))
+
+
+def _excluded(term: Term | None, target: Term, explicit: bool) -> bool:
+    """학기 필터에서 뺄 자료인지 판정한다.
+
+    학기가 명시된 자료는 기준 학기와 다르면 뺀다. 연도만 있는 자료(교육과정 등)는
+    질문이 연도를 콕 집었을 때만 연도로 거른다.
+    """
+    if term is None:
+        return False
+    if term.season is None:
+        return explicit and term.year != target.year
+    return not target.matches(term)
+
+
+def _stale(term: Term | None, target: Term, explicit: bool) -> bool:
+    """연도만 있고 기준 연도보다 오래된 자료인지. 그 주제의 최신 공지일 수 있어 빼지 않는다."""
+    return not explicit and term is not None and term.season is None and term.year < target.year
+
+
+def _demote_stale(candidates: list[Document], target: Term, explicit: bool) -> list[Document]:
+    """오래된 연도 공지를 몇 칸 뒤로 미룬다.
+
+    공지 제목의 45%가 연도만 있어, 몇 년 전 공지가 최신 질문의 top_k를 채우던 것을 막는다.
+    """
+    keyed = []
+    for rank, doc in enumerate(candidates):
+        stale = _stale(doc_term(doc), target, explicit)
+        # 같은 자리를 다투면 최신 자료가 앞선다.
+        keyed.append((rank + STALE_RANK_SHIFT * stale, stale, rank, doc))
+    return [doc for *_, doc in sorted(keyed, key=lambda k: k[:3])]
+
+
+def source_key(doc: Document) -> str:
+    """청크가 속한 자료 하나를 가리키는 키를 만든다.
+
+    Args:
+        doc: 검색 자료 청크.
+
+    Returns:
+        강의계획서는 강좌번호(URL이 모두 같아서), 공지는 URL.
+    """
+    md = doc.metadata
+    if md.get("source_type") == "syllabus" and md.get("course_code"):
+        return str(md["course_code"])
+    return str(md.get("url") or doc.page_content)
+
+
+def _limit_per_source(docs: list[Document], top_k: int) -> list[Document]:
+    """한 자료의 청크가 top_k를 다 차지하지 않도록 자료당 MAX_CHUNKS_PER_SOURCE개까지만 고른다."""
+    picked: list[Document] = []
+    counts: dict[str, int] = {}
+    for doc in docs:
+        source = source_key(doc)
+        if counts.get(source, 0) >= MAX_CHUNKS_PER_SOURCE:
+            continue
+        counts[source] = counts.get(source, 0) + 1
+        picked.append(doc)
+        if len(picked) == top_k:
+            break
+    return picked
+
+
+def filter_by_term(candidates: list[Document], target: Term, explicit: bool) -> Retrieval:
+    """후보에서 기준 학기와 다른 학기 자료를 빼고 top_k를 고른다.
+
+    Args:
+        candidates: 관련도순 후보.
+        target: 기준 학기.
+        explicit: 질문에 학기가 있었는지.
+
+    Returns:
+        top_k 자료와, 되묻기·안내에 쓸 필터 결과.
+    """
+    top_k = settings.RAG_TOP_K
+    kept: list[Document] = []
+    others: list[Term] = []
+    displaced = False
+    best_excluded = float("inf")
+    candidates = _demote_stale(candidates, target, explicit)
+    for rank, doc in enumerate(candidates):
+        term = doc_term(doc)
+        if not _excluded(term, target, explicit):
+            kept.append(doc)
+            continue
+        displaced = displaced or rank < top_k
+        best_excluded = min(best_excluded, doc.metadata["distance"])
+        if term is not None and term not in others:
+            others.append(term)
+    kept = _limit_per_source(kept, top_k)
+    # 강의계획서처럼 주제가 다른 기준 학기 자료만 있으면 기준 학기 자료가 없는 것으로 본다.
+    has_target = any(
+        (t := doc_term(d))
+        and t.season
+        and target.matches(t)
+        and d.metadata["distance"] <= best_excluded + RELEVANCE_MARGIN
+        for d in kept
+    )
+    return Retrieval(
+        documents=kept,
+        target=target,
+        explicit=explicit,
+        other_terms=others,
+        displaced=displaced,
+        has_target=has_target,
+        top_excluded=bool(candidates) and _excluded(doc_term(candidates[0]), target, explicit),
+    )
 
 
 def pick_section(candidates: list[Document], question: str) -> tuple[list[Document], list[str]]:
     """가장 관련 높은 자료가 여러 분반 과목의 강의계획서일 때 분반을 고른다.
 
-    질문에 강좌번호·'N분반'·담당교수 이름이 있으면 그 분반만 남기고,
-    없으면 후보를 그대로 두고 되물을 분반 선택지를 돌려준다.
+    Args:
+        candidates: 관련도순 후보.
+        question: 학생 질문. 강좌번호·'N분반'·담당교수 이름으로 분반을 찾는다.
+
+    Returns:
+        (후보, 분반 선택지). 질문이 분반을 가리키면 다른 분반 강의계획서를 뺀 후보와 빈 선택지,
+        가리키지 않으면 후보 그대로와 되물을 선택지.
     """
     if not candidates or candidates[0].metadata.get("source_type") != "syllabus":
         return candidates, []
@@ -382,150 +556,31 @@ def pick_section(candidates: list[Document], question: str) -> tuple[list[Docume
     return kept, []
 
 
-def clarify(retrieval: Retrieval) -> tuple[str, list[str]] | None:
-    """답하기 전에 되물어야 하면 (되묻는 말, 선택지)를 돌려준다. LLM을 거치지 않는다."""
-    if retrieval.section_options:
-        top = retrieval.documents[0].metadata if retrieval.documents else {}
-        title = (
-            str(top.get("title", "")).split(" (")[0] if top.get("source_type") == "syllabus" else ""
-        )
-        return (
-            f"{title or '이 과목'}은(는) 분반마다 담당 교수님과 수업 운영이 달라요. 몇 분반 기준으로 알려드릴까요?",
-            retrieval.section_options,
-        )
-    if retrieval.top_excluded and not retrieval.has_target and retrieval.other_terms:
-        terms = retrieval.other_terms
-        # '겨울계절학기'처럼 콕 집어 물었으면 다른 해의 같은 학기를 먼저 보여준다.
-        same = [t for t in terms if retrieval.explicit and t.season == retrieval.target.season]
-        terms = sorted(same or terms, key=Term.order, reverse=True)[:MAX_TERM_OPTIONS]
-        ask = (
-            "아래 학기 자료로 알려드릴까요?"
-            if retrieval.explicit
-            else "어느 학기 기준으로 알려드릴까요?"
-        )
-        return (
-            f"{retrieval.target.label()} 자료는 찾지 못했어요. {ask}",
-            [t.label() for t in terms],
-        )
-    return None
+def retrieve(question: str, today: date | None = None) -> Retrieval:
+    """질문에 맞는 공지·강의계획서를 찾는다.
+
+    Args:
+        question: 학생 질문.
+        today: 기준 학기를 정할 날짜. 없으면 오늘.
+
+    Returns:
+        학기 필터와 분반 선택까지 거친 검색 결과. 기준 학기는 질문에 학기가 있으면 그 학기,
+        없으면 현재 학기다.
+    """
+    asked = parse_question(question, today)
+    target = asked or current_term(today)
+    candidates = gather_candidates(question, target, asked is not None)
+    candidates, section_options = pick_section(candidates, question)
+    retrieval = filter_by_term(candidates, target, asked is not None)
+    retrieval.section_options = section_options
+    return retrieval
 
 
-# 졸업요건·교육과정은 전공과 입학년도(학번)마다 기준표가 달라서, 둘 중 하나라도 없으면
-# 모델이 여러 표 중 하나를 고르지 못하고 "찾지 못했어요"로 답한다. 그래서 먼저 되묻는다.
-_REQUIREMENT_TOPIC = re.compile(
-    r"졸업\s*(?:요건|기준|학점|조건|자격)|필수\s*(?:전공|과목)|전공\s*필수|교육\s*과정|이수\s*(?:학점|기준|요건)"
-)
-# 날짜·서류를 묻는 졸업 관련 질문("졸업요건확인서 언제 제출해?")은 전공·학번과 무관하다.
-_PROCEDURE = re.compile(r"제출|신청|일정|기간|언제|서류|확인서|마감")
-PROGRAM_OPTIONS = [
-    "심컴(심화컴퓨터공학)",
-    "글솝(글로벌소프트웨어융합)",
-    "인컴(인공지능컴퓨팅)",
-    "플솝(플랫폼소프트웨어)",
-]
-# 공지에 나오는 전공 이름·줄임말. 복수·부전공, 공학인증(ABEEK) 기준도 전공을 밝힌 것으로 본다.
-_PROGRAM = re.compile(
-    r"심컴|심화\s*컴퓨|글솝|글로벌\s*소프트웨어|인컴|인공지능\s*컴퓨팅|플솝|플랫폼\s*소프트웨어"
-    r"|첨단\s*컴퓨팅|복수\s*전공|부전공|ABEEK|공학\s*인증"
-)
-_COHORT_MENTION = re.compile(r"(?<!\d)(?:20)?\d{2}\s*학번|입학")
-COHORT_YEARS = 4  # 선택지로 보여줄 최근 입학년도 수. 그 이전은 'N학번 이전' 하나로 묶는다.
-
-
-def clarify_question(question: str, today: date | None = None) -> tuple[str, list[str]] | None:
-    """졸업요건·교육과정 질문에 전공이나 학번이 없으면 (되묻는 말, 선택지)를 돌려준다."""
-    if not _REQUIREMENT_TOPIC.search(question) or _PROCEDURE.search(question):
-        return None
-    if not _PROGRAM.search(question):
-        return (
-            "졸업요건과 교육과정은 전공마다 달라요. 어느 전공 기준으로 알려드릴까요?",
-            PROGRAM_OPTIONS,
-        )
-    if not _COHORT_MENTION.search(question):
-        year = current_term(today).year
-        options = [f"{year - i}학번" for i in range(COHORT_YEARS)]
-        return (
-            "졸업요건은 입학년도(학번)마다 달라요. 몇 학번 기준으로 알려드릴까요?",
-            [*options, f"{year - COHORT_YEARS}학번 이전"],
-        )
-    return None
-
-
-def is_requirement_question(question: str) -> bool:
-    """학번·전공별 기준표를 읽어야 하는 졸업요건·교육과정 질문인지."""
-    return bool(_REQUIREMENT_TOPIC.search(question))
-
-
-def is_clarify_reply(message: str) -> bool:
-    """전공·학번을 되물은 데 대한 답(버튼 선택이나 '23학번' 같은 입력)인지."""
-    return bool(_PROGRAM.search(message) or _COHORT_MENTION.search(message))
-
-
-def source_key(doc: Document) -> str:
-    """자료 하나를 가리키는 키. 강의계획서는 URL이 모두 같아 강좌번호로 구분한다."""
-    md = doc.metadata
-    if md.get("source_type") == "syllabus" and md.get("course_code"):
-        return str(md["course_code"])
-    return str(md.get("url") or doc.page_content)
-
-
-def _limit_per_source(docs: list[Document], top_k: int) -> list[Document]:
-    """한 공지의 청크가 top_k를 다 차지하지 않도록 자료당 MAX_CHUNKS_PER_SOURCE개까지만 고른다."""
-    picked: list[Document] = []
-    counts: dict[str, int] = {}
-    for doc in docs:
-        source = source_key(doc)
-        if counts.get(source, 0) >= MAX_CHUNKS_PER_SOURCE:
-            continue
-        counts[source] = counts.get(source, 0) + 1
-        picked.append(doc)
-        if len(picked) == top_k:
-            break
-    return picked
-
-
-def filter_by_term(candidates: list[Document], target: Term, explicit: bool) -> Retrieval:
-    """거리순 후보에서 기준 학기와 다른 학기 자료를 빼고 top_k를 고른다."""
-    top_k = settings.RAG_TOP_K
-    kept: list[Document] = []
-    others: list[Term] = []
-    displaced = False
-    best_excluded = float("inf")
-    candidates = _demote_stale(candidates, target, explicit)
-    for rank, doc in enumerate(candidates):
-        term = doc_term(doc)
-        if not _excluded(term, target, explicit):
-            kept.append(doc)
-            continue
-        displaced = displaced or rank < top_k
-        best_excluded = min(best_excluded, doc.metadata["distance"])
-        if term is not None and term not in others:
-            others.append(term)
-    kept = _limit_per_source(kept, top_k)
-    # 강의계획서처럼 주제가 다른 기준 학기 자료만 있으면 기준 학기 자료가 없는 것으로 본다.
-    has_target = any(
-        (t := doc_term(d))
-        and t.season
-        and target.matches(t)
-        and d.metadata["distance"] <= best_excluded + RELEVANCE_MARGIN
-        for d in kept
-    )
-    return Retrieval(
-        documents=kept,
-        target=target,
-        explicit=explicit,
-        other_terms=others,
-        displaced=displaced,
-        has_target=has_target,
-        top_excluded=bool(candidates) and _excluded(doc_term(candidates[0]), target, explicit),
-    )
-
-
-def search_documents(question: str) -> list[Document]:
-    return retrieve(question).documents
+# ── 답변 생성 ─────────────────────────────────────────────
 
 
 def _context(documents: list[Document]) -> str:
+    """검색 자료를 프롬프트의 [검색 자료] 블록으로 만든다."""
     contexts: list[str] = []
     for idx, doc in enumerate(documents, 1):
         md = doc.metadata
@@ -548,14 +603,18 @@ def _context(documents: list[Document]) -> str:
     return "\n\n".join(contexts) or "질문에 해당하는 검색 자료가 없습니다."
 
 
-ANSWER_INSTRUCTIONS = (
-    "공지와 강의계획서 중 질문에 가장 직접 관련된 내용으로 먼저 답하세요. 자료에 없는 내용은 추측하지 마세요. "
-    "자료 내용을 통째로 나열하지 말고, 질문에 맞춰 핵심만 설명하세요. 사용한 자료의 제목과 URL을 확인할 수 있게 하세요."
-)
-
-
 def build_prompt(question: str, documents: list[Document]) -> str:
-    """서빙과 LoRA 학습(train/build_rag_sft.py)이 함께 쓰는 프롬프트. 바꾸면 재학습이 필요하다."""
+    """LLM에 보낼 프롬프트를 만든다.
+
+    서빙과 LoRA 학습(``train/build_rag_sft.py``)이 함께 쓴다. 바꾸면 재학습이 필요하다.
+
+    Args:
+        question: 학생 질문.
+        documents: 근거로 넣을 검색 자료.
+
+    Returns:
+        지침·검색 자료·질문이 담긴 프롬프트.
+    """
     return (
         f"당신은 경북대학교 학생을 돕는 AI 튜터입니다. 한국어로 자연스럽고 직접적으로 답변하세요.\n\n"
         f"[답변 지침]\n{ANSWER_INSTRUCTIONS}\n\n"
@@ -564,11 +623,41 @@ def build_prompt(question: str, documents: list[Document]) -> str:
     )
 
 
+def is_refusal(answer: str) -> bool:
+    """모델이 학습한 거절 문장으로 답했는지 확인한다.
+
+    Args:
+        answer: 모델 답변.
+
+    Returns:
+        ``REFUSAL_MARKER``가 들어 있으면 True.
+    """
+    return REFUSAL_MARKER in answer
+
+
 class NoticeRagChain:
+    """검색 자료를 근거로 LLM 답변을 만드는 체인.
+
+    Args:
+        llm: ``invoke(prompt)``가 ``content`` 속성이 있는 응답을 돌려주는 채팅 모델.
+    """
+
     def __init__(self, llm: Any) -> None:
         self.llm = llm
 
     def invoke(self, inputs: dict[str, str], retrieval: Retrieval | None = None) -> dict[str, Any]:
+        """질문에 답한다.
+
+        Args:
+            inputs: ``{"query": 질문}``. 다른 키는 무시한다.
+            retrieval: 미리 검색한 결과. 없으면 여기서 검색한다.
+
+        Returns:
+            ``{"result": 답변, "source_documents": 근거 자료}``. 기준 학기 안내가 있으면 답변 앞에 붙는다.
+
+        Raises:
+            ValueError: 질문이 비어 있을 때.
+        """
         question = str(inputs.get("query", "")).strip()
         if not question:
             raise ValueError("질문이 비어 있습니다.")
@@ -580,15 +669,8 @@ class NoticeRagChain:
         return {"result": answer, "source_documents": retrieval.documents}
 
 
-# 학습 데이터(train/build_rag_sft.py)의 거절 답변. LoRA가 이 문장으로 답했는지 확인할 때 쓴다.
-REFUSAL_MARKER = "자료에서는 해당 내용을 찾지 못했어요"
-
-
-def is_refusal(answer: str) -> bool:
-    return REFUSAL_MARKER in answer
-
-
 def _served_model_names() -> set[str]:
+    """vLLM이 서빙하는 모델 이름(기반 모델 + LoRA 어댑터)."""
     adapters = json.loads(settings.VLLM_LORA_ADAPTERS or "{}")
     if not isinstance(adapters, dict):
         raise ValueError("VLLM_LORA_ADAPTERS는 JSON 객체여야 합니다.")
@@ -596,12 +678,30 @@ def _served_model_names() -> set[str]:
 
 
 def resolve_model_name(model_name: str | None = None) -> str:
-    """요청 모델 → 기본 모델(VLLM_DEFAULT_MODEL) → 기반 모델 순으로 실제 사용할 모델명을 정한다."""
+    """실제로 쓸 모델 이름을 정한다.
+
+    Args:
+        model_name: 요청에서 지정한 모델.
+
+    Returns:
+        요청 모델, ``VLLM_DEFAULT_MODEL``, 기반 모델 순으로 처음 비어 있지 않은 값.
+    """
     return model_name or settings.VLLM_DEFAULT_MODEL or settings.VLLM_BASE_MODEL
 
 
 def build_rag_chain(model_name: str | None = None) -> NoticeRagChain:
-    """vLLM OpenAI 호환 API로 결정적(temperature 0) 답변을 생성하는 RAG 체인."""
+    """결정적(temperature 0) 답변을 vLLM OpenAI 호환 API로 만드는 체인을 만든다.
+
+    Args:
+        model_name: 쓸 모델. 없으면 ``resolve_model_name`` 규칙을 따른다.
+
+    Returns:
+        답변 체인.
+
+    Raises:
+        RuntimeError: 검색 색인이 준비되지 않았거나 vLLM 주소·모델이 설정되지 않았을 때.
+        ValueError: vLLM에 등록되지 않은 모델을 요청했을 때.
+    """
     _ready()
     if not settings.VLLM_BASE_URL or not settings.VLLM_BASE_MODEL:
         raise RuntimeError("VLLM_BASE_URL과 VLLM_BASE_MODEL을 설정해야 합니다.")

@@ -30,11 +30,28 @@ MAX_SERVED_RANK = 16  # modal_app.py --max-lora-rank
 
 
 def normalize(text):
+    """중복 판정용으로 공백·기호를 지우고 소문자로 바꾼다.
+
+    Args:
+        text: 원문.
+
+    Returns:
+        비교용 문자열.
+    """
     return re.sub(r"[\s\W_]+", "", text.lower())
 
 
 def load_rows(paths):
-    """JSONL들을 prompt/completion 대화 형식으로 읽고, 같은 질문(프롬프트)은 한 번만 남긴다."""
+    """JSONL을 prompt/completion 대화 형식으로 읽는다.
+
+    예전 ``{"instruction", "output"}`` 형식도 읽는다. 마지막 프롬프트가 같은 예시는 한 번만 남긴다.
+
+    Args:
+        paths: JSONL 경로들.
+
+    Returns:
+        ``{"prompt": [...], "completion": [...]}`` 목록.
+    """
     rows, seen = [], set()
     for path in paths:
         count = 0
@@ -63,7 +80,18 @@ def load_rows(paths):
 
 
 def drop_too_long(rows, tokenizer, max_length):
-    """잘리면 답변 끝이 사라져 잘못 배우므로, 길이를 넘는 예시는 빼고 개수를 알린다."""
+    """토큰 수가 ``max_length``를 넘는 예시를 뺀다.
+
+    잘리면 답변 끝이 사라져 잘못 배우기 때문이다.
+
+    Args:
+        rows: 학습 예시.
+        tokenizer: 채팅 템플릿이 있는 토크나이저.
+        max_length: 최대 토큰 수.
+
+    Returns:
+        길이 안에 드는 예시.
+    """
     kept = [
         r
         for r in rows
@@ -75,6 +103,7 @@ def drop_too_long(rows, tokenizer, max_length):
 
 
 def main():
+    """LoRA를 학습하고 검증 손실이 가장 낮은 어댑터를 저장한다."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", nargs="+", default=DEFAULT_TRAIN)
     parser.add_argument("--eval-data", nargs="*", default=DEFAULT_EVAL, help="비우면 검증 생략")

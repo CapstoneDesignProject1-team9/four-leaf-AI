@@ -1,8 +1,11 @@
-"""Serve the Llama 3.1 base model and the student LoRA on Modal with vLLM.
+"""Modal에서 vLLM으로 Llama 3.1 8B 기반 모델과 학생용 LoRA를 서빙한다.
 
-The API is OpenAI-compatible. Pass ``meta-llama/Llama-3.1-8B-Instruct``
-(same as the app's ``VLLM_BASE_MODEL``) or ``student-lora`` as the request's
-``model`` value.
+API는 OpenAI 호환이다. 요청의 ``model``에 ``meta-llama/Llama-3.1-8B-Instruct``(앱의
+``VLLM_BASE_MODEL``과 같다) 또는 ``student-lora``를 넣는다. 요청이 없으면 컨테이너가 0개로 줄고,
+그 뒤 첫 요청은 콜드 스타트를 기다린다.
+
+배포:
+    modal deploy modal_app.py
 """
 
 import subprocess
@@ -55,10 +58,19 @@ vllm_image = (
     secrets=[modal.Secret.from_name("huggingface-secret")],
 )
 class LlamaServer:
-    """Run an authenticated, scale-to-zero OpenAI-compatible vLLM server."""
+    """인증이 걸린 OpenAI 호환 vLLM 서버. 쉬면 0개로 줄어든다."""
 
     @modal.enter()
     def start(self):
+        """vLLM 서버를 띄우고 모델 로드가 끝날 때까지 기다린다.
+
+        Modal은 포트가 열리면 준비됐다고 보므로, ``/health``가 응답할 때까지 직접 기다려
+        모델 로드 실패가 분명히 드러나게 한다.
+
+        Raises:
+            RuntimeError: Hugging Face 토큰이 없거나 vLLM이 시작 중에 죽었을 때.
+            TimeoutError: 제한 시간 안에 준비되지 않았을 때.
+        """
         import os
 
         # Support either common Hugging Face token variable name in the existing
@@ -120,6 +132,7 @@ class LlamaServer:
 
     @modal.exit()
     def stop(self):
+        """vLLM 프로세스를 끝내고 모델 캐시 볼륨을 저장한다."""
         if self.process.poll() is None:
             self.process.terminate()
             try:

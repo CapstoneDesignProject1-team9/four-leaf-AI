@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 
 from app.api.v1 import chat
-from app.chains.rag_chain import PROGRAM_OPTIONS, clarify_question, is_clarify_reply
+from app.chains.clarify import PROGRAM_OPTIONS, clarify_question, is_clarify_reply
 from app.models.schemas import ChatRequest
 
 TODAY = date(2026, 12, 4)

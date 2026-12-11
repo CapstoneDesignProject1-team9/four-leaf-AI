@@ -1,4 +1,11 @@
-"""Selenium crawler for public KNU Computer Science syllabi."""
+"""경북대 IT대학 강의계획서(공개)를 Selenium으로 수집한다.
+
+연도·학기·학과를 골라 조회한 뒤 과목마다 강의계획서 팝업의 탭(개요, 주차별 계획 등)을 읽어
+JSONL로 저장한다. 이미 저장한 과목은 건너뛰므로 중간에 멈춰도 이어서 수집할 수 있다.
+
+실행:
+    python knowledge/crawlers/crawl_knu_syllabi.py --year 2026 --semester 2학기
+"""
 
 from __future__ import annotations
 
@@ -69,6 +76,7 @@ COURSE_FIELDS = tuple(GRID_COLUMNS)
 
 
 def parse_args() -> argparse.Namespace:
+    """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description="경북대학교 IT대학 강의계획서 수집기")
     parser.add_argument("--year", type=int, default=date.today().year, help="개설연도")
     parser.add_argument(
@@ -95,6 +103,14 @@ def parse_args() -> argparse.Namespace:
 
 
 def make_driver(headless: bool = False) -> webdriver.Chrome:
+    """크롬 드라이버를 만든다.
+
+    Args:
+        headless: 창 없이 실행할지.
+
+    Returns:
+        한국어·넓은 창으로 설정한 드라이버.
+    """
     options = webdriver.ChromeOptions()
     options.add_argument("--lang=ko-KR")
     options.add_argument("--window-size=1600,1100")
@@ -105,12 +121,33 @@ def make_driver(headless: bool = False) -> webdriver.Chrome:
 
 
 def wait_for_id(driver: webdriver.Chrome, element_id: str, timeout: int):
+    """id로 요소가 나타날 때까지 기다린다.
+
+    Args:
+        driver: 드라이버.
+        element_id: 요소 id.
+        timeout: 최대 대기 시간(초).
+
+    Returns:
+        찾은 요소.
+    """
     return WebDriverWait(driver, timeout).until(ec.presence_of_element_located((By.ID, element_id)))
 
 
 def choose_websquare_option(
     driver: webdriver.Chrome, element_id: str, value: str, timeout: int
 ) -> None:
+    """WebSquare 콤보박스(select 또는 커스텀 목록)에서 값을 고른다.
+
+    Args:
+        driver: 드라이버.
+        element_id: 콤보박스 id.
+        value: 고를 항목의 표시 이름.
+        timeout: 최대 대기 시간(초).
+
+    Raises:
+        TimeoutException: 시간 안에 항목을 찾지 못했을 때.
+    """
     wait_for_id(driver, element_id, timeout)
     tag_name = driver.execute_script(
         "const element = document.getElementById(arguments[0]); return element && element.tagName.toLowerCase();",
@@ -183,6 +220,14 @@ def choose_websquare_option(
 
 
 def set_search_filters(driver: webdriver.Chrome, year: int, semester: str, timeout: int) -> None:
+    """개설연도·학기·대학 조회 조건을 넣는다. 반영되지 않으면 세 번까지 다시 시도한다.
+
+    Args:
+        driver: 드라이버.
+        year: 개설연도.
+        semester: 개설학기.
+        timeout: 최대 대기 시간(초).
+    """
     for attempt in range(3):
         try:
             year_input = wait_for_id(driver, "schEstblYear___input", timeout)
@@ -221,6 +266,16 @@ def set_search_filters(driver: webdriver.Chrome, year: int, semester: str, timeo
 def search_department(
     driver: webdriver.Chrome, department: str, timeout: int
 ) -> list[dict[str, str]]:
+    """학과 하나를 조회해 과목 목록을 읽는다.
+
+    Args:
+        driver: 드라이버.
+        department: 학과 이름.
+        timeout: 최대 대기 시간(초).
+
+    Returns:
+        과목 행 목록. 각 행에 ``_department_filter``를 붙인다.
+    """
     choose_websquare_option(driver, "schSbjetCd3", department, timeout)
     click_search(driver, timeout)
     rows = collect_all_rows(driver, timeout)
@@ -230,6 +285,12 @@ def search_department(
 
 
 def click_search(driver: webdriver.Chrome, timeout: int) -> None:
+    """조회 버튼을 누르고 목록이 바뀔 때까지 기다린다.
+
+    Args:
+        driver: 드라이버.
+        timeout: 최대 대기 시간(초).
+    """
     previous_codes = tuple(row["course_code"] for row in read_rendered_rows(driver))
     wait_for_id(driver, "btnSearch", timeout)
     driver.execute_script(
@@ -250,6 +311,14 @@ def click_search(driver: webdriver.Chrome, timeout: int) -> None:
 
 
 def read_rendered_rows(driver: webdriver.Chrome) -> list[dict[str, str]]:
+    """그리드에 지금 그려진 행만 읽는다(가상 스크롤이라 일부만 그려진다).
+
+    Args:
+        driver: 드라이버.
+
+    Returns:
+        과목 행 목록(그리드 행 번호 포함).
+    """
     cells = driver.find_elements(By.CSS_SELECTOR, f"[id^='{GRID_ID}_cell_'][id$='_6']")
     indexes = set()
     for cell in cells:
@@ -312,6 +381,16 @@ def collect_all_rows(driver: webdriver.Chrome, timeout: int) -> list[dict[str, s
 
 
 def open_course_detail(driver: webdriver.Chrome, row: dict[str, str], timeout: int):
+    """과목 행을 더블클릭해 강의계획서 새 창을 열고 그 창으로 옮긴다.
+
+    Args:
+        driver: 드라이버.
+        row: 과목 행.
+        timeout: 최대 대기 시간(초).
+
+    Returns:
+        (원래 창, 강의계획서 창) 핸들.
+    """
     main_handle = driver.current_window_handle
     handles_before = set(driver.window_handles)
     cell = driver.find_element(By.ID, f"{GRID_ID}_cell_{row['_grid_index']}_0")
@@ -329,6 +408,15 @@ def open_course_detail(driver: webdriver.Chrome, row: dict[str, str], timeout: i
 
 
 def read_syllabus_tabs(driver: webdriver.Chrome, timeout: int) -> dict[str, str]:
+    """강의계획서 팝업의 탭을 차례로 눌러 내용을 읽는다.
+
+    Args:
+        driver: 강의계획서 창으로 옮긴 드라이버.
+        timeout: 최대 대기 시간(초).
+
+    Returns:
+        탭 이름 → 본문. 열리지 않은 탭은 빈 문자열.
+    """
     details = {}
     for name, suffix in SYLLABUS_TABS.items():
         tab_id = f"popupContent_tabCon_tab_{suffix}_tabHTML"
@@ -343,6 +431,12 @@ def read_syllabus_tabs(driver: webdriver.Chrome, timeout: int) -> dict[str, str]
 
 
 def close_course_detail(driver: webdriver.Chrome, handles: tuple[str, str]) -> None:
+    """강의계획서 창을 닫고 원래 창으로 돌아간다.
+
+    Args:
+        driver: 드라이버.
+        handles: ``open_course_detail`` 결과.
+    """
     main_handle, detail_handle = handles
     if detail_handle in driver.window_handles:
         driver.switch_to.window(detail_handle)
@@ -352,6 +446,13 @@ def close_course_detail(driver: webdriver.Chrome, handles: tuple[str, str]) -> N
 
 
 def save_item(output, row: dict[str, str], details: dict[str, str]) -> None:
+    """과목 하나를 JSONL에 한 줄로 저장한다.
+
+    Args:
+        output: 열린 출력 파일.
+        row: 과목 행.
+        details: 탭 이름 → 본문.
+    """
     content = "\n\n".join(f"[{name}]\n{text}" for name, text in details.items() if text)
     item = {field: row.get(field, "") for field in COURSE_FIELDS}
     item.update(
@@ -368,6 +469,16 @@ def save_item(output, row: dict[str, str], details: dict[str, str]) -> None:
 
 
 def course_metadata_from_syllabus(details: dict[str, str]) -> dict[str, str]:
+    """강의계획서 개요 탭에서 강좌번호·과목명·학점 등 메타데이터를 읽는다.
+
+    목록 행이 비어 있을 때(수동 모드) 강의계획서 본문으로 과목을 알아내는 데 쓴다.
+
+    Args:
+        details: 탭 이름 → 본문.
+
+    Returns:
+        과목 필드 dict. 찾지 못한 값은 빈 문자열.
+    """
     text = " ".join(details.get("general", "").split())
     metadata = {field: "" for field in COURSE_FIELDS}
 
@@ -435,11 +546,20 @@ def course_metadata_from_syllabus(details: dict[str, str]) -> dict[str, str]:
 
 
 def course_identity_from_syllabus(details: dict[str, str]) -> dict[str, str]:
+    """강의계획서에서 강좌번호와 과목명만 뽑는다.
+
+    Args:
+        details: 탭 이름 → 본문.
+
+    Returns:
+        찾은 값만 담은 dict.
+    """
     metadata = course_metadata_from_syllabus(details)
     return {key: metadata[key] for key in ("course_code", "course_name") if metadata[key]}
 
 
 def normalize_semester(value: str) -> str:
+    """영문 학기 표기를 한국어로 바꾸고 공백·대소문자를 맞춘다."""
     normalized = " ".join((value or "").split()).lower()
     aliases = {
         "1st semester": "1학기",
@@ -451,6 +571,14 @@ def normalize_semester(value: str) -> str:
 
 
 def course_key(row: dict[str, str]) -> tuple[str, str, str] | None:
+    """중복 판정용 강좌 키를 만든다.
+
+    Args:
+        row: 과목 행 또는 저장된 레코드.
+
+    Returns:
+        (연도, 학기, 강좌번호). 강좌번호가 없으면 None.
+    """
     code = (row.get("course_code") or "").strip()
     if not code:
         return None
@@ -462,6 +590,14 @@ def course_key(row: dict[str, str]) -> tuple[str, str, str] | None:
 
 
 def load_existing_course_keys(path: Path) -> set[tuple[str, str, str]]:
+    """이미 저장한 과목의 키를 읽는다. 이어서 수집할 때 건너뛰는 데 쓴다.
+
+    Args:
+        path: 출력 JSONL.
+
+    Returns:
+        강좌 키 집합. 파일이 없으면 빈 집합.
+    """
     keys: set[tuple[str, str, str]] = set()
     if not path.exists():
         return keys
@@ -483,6 +619,14 @@ def load_existing_course_keys(path: Path) -> set[tuple[str, str, str]]:
 def listen_for_manual_commands(
     commands: queue.Queue[str], ready_for_command: threading.Event
 ) -> None:
+    """수동 모드에서 터미널 입력(Enter=다음 학과, q=종료)을 받아 큐에 넣는다.
+
+    별도 스레드에서 돈다.
+
+    Args:
+        commands: 명령을 넣을 큐.
+        ready_for_command: 입력을 받을 차례가 되면 켜지는 이벤트.
+    """
     while True:
         ready_for_command.wait()
         ready_for_command.clear()
@@ -507,6 +651,23 @@ def collect_manual_details(
     ready_for_command: threading.Event,
     saved_course_keys: set[tuple[str, str, str]],
 ) -> tuple[int, bool]:
+    """수동 모드: 사람이 브라우저에서 연 강의계획서 창을 감지해 저장한다.
+
+    Args:
+        driver: 드라이버.
+        output: 열린 출력 파일.
+        department: 지금 학과.
+        rows: 학과 과목 목록.
+        timeout: 최대 대기 시간(초).
+        max_courses: 최대 저장 과목 수(0이면 제한 없음).
+        total_saved: 지금까지 저장한 수.
+        commands: 터미널 명령 큐.
+        ready_for_command: 입력 차례 이벤트.
+        saved_course_keys: 이미 저장한 강좌 키.
+
+    Returns:
+        (저장한 총수, 전체 종료 여부).
+    """
     main_handle = driver.current_window_handle
     rows_by_code = {row.get("course_code"): row for row in rows}
     processed_handles: set[str] = set()
@@ -591,6 +752,11 @@ def collect_manual_details(
 
 
 def main() -> int:
+    """강의계획서를 수집한다.
+
+    Returns:
+        종료 코드. 실패하면 어느 단계에서 멈췄는지 출력한다.
+    """
     args = parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     driver = make_driver(args.headless and not args.manual_details)

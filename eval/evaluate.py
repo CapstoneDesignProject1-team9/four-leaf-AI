@@ -1,9 +1,18 @@
-"""Evaluate saved model outputs and write paper-oriented CSV tables.
+"""저장된 모델 답변을 채점해 논문용 CSV 표를 만든다.
 
-Set EVAL_DATASET_PATH to select student_eval_dataset.json or
-professor_eval_dataset.json. Claude scores every non-empty answer; human
-scores are read from human_evaluation.csv when present. Generation latency
-must be recorded by generate_answers.py and is never inferred by the judge.
+``EVAL_DATASET_PATH``로 평가셋(``student_eval_dataset.json`` 등)을 고른다. 비어 있지 않은 답변은
+모두 Claude가 채점하고, ``human_evaluation.csv``가 있으면 사람 평가 점수도 읽는다. 생성 시간은
+``generate_answers.py``가 기록한 값만 쓰고 채점 모델이 추정하지 않는다.
+
+출력(``{dataset}_`` 접두사):
+    eval_results.csv: 답변별 점수.
+    condition_summary.csv: 조건·주제별 평균과 95% 신뢰구간.
+    hypothesis_tests.csv: 미리 정한 짝 비교(paired t, Wilcoxon, Holm 보정).
+
+학생 평가셋이면 ``eval/tracking.py``로 실행 기록(``eval/runs/``)도 남긴다.
+
+실행:
+    EVAL_RUN_NAME="RAFT 10%" EVAL_DATASET_PATH=eval/raft10.json python eval/evaluate.py
 """
 
 from __future__ import annotations
@@ -68,6 +77,8 @@ CONDITION_ALIASES = {
 
 
 class JudgeResult(BaseModel):
+    """Claude 채점 결과 한 건의 스키마. 점수는 1~5점이다."""
+
     overall_score: conint(ge=1, le=5) = Field(description="전체 품질 1~5")
     accuracy: conint(ge=1, le=5) = Field(description="정확성 1~5")
     completeness: conint(ge=1, le=5) = Field(description="완결성 1~5")
@@ -83,7 +94,17 @@ rouge = rouge_scorer.RougeScorer(["rougeL"], use_stemmer=False)
 
 
 def anthropic_llm(model: str, api_key: str) -> ChatAnthropic:
-    """Newer Claude models reject `temperature`; only send it to legacy models."""
+    """채점용 Claude 모델을 만든다.
+
+    최신 Claude 모델은 ``temperature``를 받지 않으므로 예전 모델에만 0으로 보낸다.
+
+    Args:
+        model: Claude 모델 이름.
+        api_key: Anthropic API 키.
+
+    Returns:
+        LangChain 채팅 모델.
+    """
     kwargs: dict[str, Any] = {"model": model, "api_key": api_key}
     if accepts_temperature(model):
         kwargs["temperature"] = 0.0
@@ -91,18 +112,53 @@ def anthropic_llm(model: str, api_key: str) -> ChatAnthropic:
 
 
 def accepts_temperature(model: str) -> bool:
+    """모델이 ``temperature`` 인자를 받는 예전 Claude 모델인지 확인한다.
+
+    Args:
+        model: Claude 모델 이름.
+
+    Returns:
+        claude-3 계열이나 -4 계열이면 True.
+    """
     return model.startswith("claude-3") or "-4" in model
 
 
 def model_condition(name: str) -> str:
+    """답변 파일의 모델 이름을 논문의 실험 조건 이름으로 바꾼다.
+
+    Args:
+        name: 평가셋 ``models``의 키.
+
+    Returns:
+        조건 이름. 별칭이 없으면 그대로.
+    """
     return CONDITION_ALIASES.get(name, name)
 
 
 def question_id(item: dict[str, Any], index: int) -> str:
+    """문항 ID를 정한다.
+
+    Args:
+        item: 평가셋 문항.
+        index: 문항 순서(0부터).
+
+    Returns:
+        ``question_id``가 있으면 그 값, 없으면 ``Q001`` 형식.
+    """
     return str(item.get("question_id") or f"Q{index + 1:03d}")
 
 
 def build_judge_input(item: dict[str, Any], model_name: str, answer: str) -> dict[str, Any]:
+    """채점 프롬프트에 넣을 값을 만든다.
+
+    Args:
+        item: 평가셋 문항.
+        model_name: 답변을 만든 조건(평가셋의 키).
+        answer: 채점할 답변.
+
+    Returns:
+        질문·기준 답안·검색 문맥·답변·역할·검토 기준.
+    """
     professor_questions = item.get("student_questions")
     question = item["question"]
     if professor_questions:
@@ -121,6 +177,18 @@ def build_judge_input(item: dict[str, Any], model_name: str, answer: str) -> dic
 async def judge_one(
     chain: Any, values: dict[str, Any], sem: asyncio.Semaphore, idx: int, total: int
 ) -> dict[str, Any]:
+    """답변 하나를 채점한다. 실패하면 잠시 쉬었다가 세 번까지 다시 시도한다.
+
+    Args:
+        chain: ``create_judge_chain`` 결과.
+        values: ``build_judge_input`` 결과.
+        sem: 동시 요청 수를 제한하는 세마포어.
+        idx: 진행 표시용 순번.
+        total: 전체 답변 수.
+
+    Returns:
+        ``JudgeResult`` 필드의 dict. 끝내 실패하면 점수는 NaN, ``reason``에 오류를 적는다.
+    """
     async with sem:
         for attempt in range(3):
             try:
@@ -146,6 +214,14 @@ async def judge_one(
 
 
 def create_judge_chain() -> Any:
+    """채점 프롬프트 → Claude → JSON 파서 체인을 만든다.
+
+    Returns:
+        ``ainvoke``로 채점 결과 dict를 돌려주는 체인.
+
+    Raises:
+        RuntimeError: ``ANTHROPIC_API_KEY``가 없을 때.
+    """
     key = os.getenv("ANTHROPIC_API_KEY")
     if not key:
         raise RuntimeError("ANTHROPIC_API_KEY is required to score model answers")
@@ -185,6 +261,14 @@ def create_judge_chain() -> Any:
 
 
 def ragas_scores(dataset: list[dict[str, Any]]) -> dict[tuple[int, str], dict[str, float]]:
+    """검색 문맥이 있는 답변의 RAGAS 지표(Faithfulness, Context Precision)를 계산한다.
+
+    Args:
+        dataset: 평가셋 문항.
+
+    Returns:
+        (문항 순서, 조건) → 지표 값. RAGAS가 없거나 실패하면 빈 dict.
+    """
     rows, keys = [], []
     for i, item in enumerate(dataset):
         for raw_name, answer in item.get("models", {}).items():
@@ -244,6 +328,14 @@ def ragas_scores(dataset: list[dict[str, Any]]) -> dict[tuple[int, str], dict[st
 
 
 def mean_ci(values: pd.Series) -> tuple[float, float]:
+    """평균의 95% t-신뢰구간을 구한다.
+
+    Args:
+        values: 숫자 열. 숫자가 아닌 값은 무시한다.
+
+    Returns:
+        (하한, 상한). 값이 2개 미만이면 (NaN, NaN).
+    """
     v = pd.to_numeric(values, errors="coerce").dropna().to_numpy(float)
     if len(v) < 2:
         return (np.nan, np.nan)
@@ -252,6 +344,15 @@ def mean_ci(values: pd.Series) -> tuple[float, float]:
 
 
 def condition_summaries(rows: list[dict[str, Any]], dataset_name: str) -> pd.DataFrame:
+    """조건별, 주제×조건별 지표 평균과 신뢰구간 표를 만든다.
+
+    Args:
+        rows: 답변별 점수 행.
+        dataset_name: 평가셋 이름(``student`` 등).
+
+    Returns:
+        지표마다 한 행인 요약 표. 전체는 ``Topic="ALL"``.
+    """
     frame = pd.DataFrame(rows)
     if frame.empty:
         return pd.DataFrame()
@@ -321,6 +422,14 @@ def condition_summaries(rows: list[dict[str, Any]], dataset_name: str) -> pd.Dat
 
 
 def holm_adjust(p_values: list[float]) -> list[float]:
+    """Holm-Bonferroni 방식으로 p값을 보정한다.
+
+    Args:
+        p_values: 원래 p값. NaN은 그대로 둔다.
+
+    Returns:
+        같은 순서의 보정 p값.
+    """
     valid = [(i, p) for i, p in enumerate(p_values) if np.isfinite(p)]
     adjusted = [np.nan] * len(p_values)
     ordered = sorted(valid, key=lambda pair: pair[1])
@@ -333,6 +442,14 @@ def holm_adjust(p_values: list[float]) -> list[float]:
 
 
 def test_differences(diff: np.ndarray) -> dict[str, float]:
+    """짝지은 차이에 대해 평균·신뢰구간·paired t·Wilcoxon·효과크기를 구한다.
+
+    Args:
+        diff: 문항별 차이(조건 A − 조건 B).
+
+    Returns:
+        N, 평균 차이, 95% CI, t·p, Wilcoxon·p, Cohen's dz. 값이 2개 미만이면 NaN.
+    """
     diff = np.asarray(diff, dtype=float)
     diff = diff[np.isfinite(diff)]
     n = len(diff)
@@ -376,7 +493,19 @@ def test_differences(diff: np.ndarray) -> dict[str, float]:
 def cluster_bootstrap_corr(
     frame: pd.DataFrame, x: str, y: str, reps: int = 1000
 ) -> tuple[float, float, float, float]:
-    """Percentile CIs resampling questions as clusters, preserving repeated model rows."""
+    """문항 단위 부트스트랩으로 두 점수 열의 상관계수 신뢰구간을 구한다.
+
+    같은 문항에 조건별 행이 여러 개 있으므로 행이 아니라 문항을 묶음으로 다시 뽑는다.
+
+    Args:
+        frame: ``Question_ID``와 두 점수 열이 있는 표.
+        x: 첫 번째 점수 열.
+        y: 두 번째 점수 열.
+        reps: 부트스트랩 반복 횟수.
+
+    Returns:
+        (Pearson 2.5%, 97.5%, Spearman 2.5%, 97.5%). 문항이 3개 미만이면 NaN.
+    """
     clusters = frame["Question_ID"].drop_duplicates().tolist()
     if len(clusters) < 3:
         return (np.nan, np.nan, np.nan, np.nan)
@@ -409,7 +538,15 @@ def cluster_bootstrap_corr(
 
 
 def planned_contrasts(frame: pd.DataFrame, dataset_name: str) -> pd.DataFrame:
-    """Paired, pre-specified comparisons by question ID; excludes missing pairs."""
+    """미리 정한 조건 비교를 문항 ID로 짝지어 검정한다. 짝이 없는 문항은 뺀다.
+
+    Args:
+        frame: 답변별 점수 표.
+        dataset_name: 평가셋 이름. 학생·교수자 평가셋마다 비교가 다르다.
+
+    Returns:
+        가설·지표마다 한 행인 검정 표. p값은 같은 지표 안에서 Holm 보정한다.
+    """
     if frame.empty:
         return pd.DataFrame()
 
@@ -528,6 +665,16 @@ def planned_contrasts(frame: pd.DataFrame, dataset_name: str) -> pd.DataFrame:
 def human_outputs(
     raw_rows: list[dict[str, Any]], human_path: Path, dataset_name: str
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """사람 평가 CSV를 읽어 요약·평가자 일치도·Claude와의 상관 표를 만든다.
+
+    Args:
+        raw_rows: 이번 실행의 답변별 Claude 점수 행. 이 문항·조건만 남긴다.
+        human_path: ``human_evaluation.csv`` 경로.
+        dataset_name: 평가셋 이름.
+
+    Returns:
+        (사람 평가 요약, 평가자 일치도, Claude-사람 상관). 파일이나 열이 없으면 빈 표.
+    """
     if not human_path.exists():
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
@@ -617,6 +764,11 @@ def human_outputs(
 
 
 async def main() -> None:
+    """평가셋을 채점하고 결과 CSV와 실행 기록을 저장한다.
+
+    Raises:
+        SystemExit: 평가셋이 없거나 채점할 답변이 없을 때.
+    """
     if not DATASET_PATH.exists():
         raise SystemExit(f"Evaluation dataset not found: {DATASET_PATH}")
     dataset = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
@@ -788,6 +940,7 @@ async def main() -> None:
 
 
 def cli() -> None:
+    """명령줄 진입점."""
     asyncio.run(main())
 
 

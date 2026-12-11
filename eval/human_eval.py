@@ -53,6 +53,16 @@ SEED = 20261106
 
 # ───────────────────────────── sheet ─────────────────────────────
 def build_sheet(dataset_path: Path, out_dir: Path, seed: int, allow_missing: bool) -> None:
+    """평가자용 맹검 평가 시트, 평가 템플릿 CSV, 조건 키 파일을 만든다.
+
+    문항마다 네 조건의 답변을 A~D로 섞어 평가자가 조건을 알 수 없게 한다.
+
+    Args:
+        dataset_path: 답변이 채워진 평가셋.
+        out_dir: 출력 폴더.
+        seed: 섞는 순서의 시드.
+        allow_missing: 빈 답변이 있어도 만들지(점검용).
+    """
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     problems = []
     for item in dataset:
@@ -127,6 +137,15 @@ def build_sheet(dataset_path: Path, out_dir: Path, seed: int, allow_missing: boo
 
 # ──────────────────────────── analyze ────────────────────────────
 def load_ratings(ratings_dir: Path, key_path: Path) -> pd.DataFrame:
+    """평가자 CSV를 모두 읽어 조건 키와 맞춘다.
+
+    Args:
+        ratings_dir: 평가자별 CSV가 있는 폴더.
+        key_path: 맹검 라벨 → 조건 키 파일.
+
+    Returns:
+        평가 한 건당 한 행(평가자, 문항, 조건, 정확성, 응답 유형). 범위 밖 값은 경고하고 뺀다.
+    """
     files = sorted(ratings_dir.glob("*.csv"))
     if not files:
         sys.exit(f"평가 파일이 없습니다: {ratings_dir}/*.csv")
@@ -162,6 +181,14 @@ def load_ratings(ratings_dir: Path, key_path: Path) -> pd.DataFrame:
 
 
 def majority_type(votes: list[int]) -> str:
+    """평가자 투표에서 다수결 응답 유형을 정한다.
+
+    Args:
+        votes: 응답 유형 코드.
+
+    Returns:
+        유형 이름. 1위가 동률이면 ``no_majority``.
+    """
     counts = pd.Series(votes).value_counts()
     if len(counts) > 1 and counts.iloc[0] == counts.iloc[1]:
         return "no_majority"
@@ -169,6 +196,15 @@ def majority_type(votes: list[int]) -> str:
 
 
 def by_item(r: pd.DataFrame, scope_of: dict[str, str]) -> pd.DataFrame:
+    """문항×조건마다 평균 정확성과 다수결 응답 유형을 낸다.
+
+    Args:
+        r: ``load_ratings`` 결과.
+        scope_of: 문항 ID → ``in_scope``/``out_of_scope``.
+
+    Returns:
+        문항×조건 표.
+    """
     rows = []
     for (qid, model), g in r.groupby(["question_id", "model"]):
         votes = g["response_type"].tolist()
@@ -188,6 +224,16 @@ def by_item(r: pd.DataFrame, scope_of: dict[str, str]) -> pd.DataFrame:
 
 
 def summarize(items: pd.DataFrame, r: pd.DataFrame, scope_of: dict[str, str]) -> pd.DataFrame:
+    """범위(전체·답이 있는 문항·범위 밖)와 조건별로 정확성과 응답 유형 비율을 요약한다.
+
+    Args:
+        items: ``by_item`` 결과.
+        r: ``load_ratings`` 결과.
+        scope_of: 문항 ID → 범위.
+
+    Returns:
+        범위×조건 요약 표(비율은 %).
+    """
     r = r.assign(scope=r["question_id"].map(scope_of).fillna("in_scope"))
     rows = []
     for scope in ("all", "in_scope", "out_of_scope"):
@@ -244,6 +290,14 @@ def summarize(items: pd.DataFrame, r: pd.DataFrame, scope_of: dict[str, str]) ->
 
 
 def holm(p: list[float]) -> list[float]:
+    """Holm-Bonferroni 방식으로 p값을 보정한다.
+
+    Args:
+        p: 원래 p값.
+
+    Returns:
+        같은 순서의 보정 p값.
+    """
     order = np.argsort(p)
     adj, running = np.empty(len(p)), 0.0
     for rank, idx in enumerate(order):
@@ -253,6 +307,16 @@ def holm(p: list[float]) -> list[float]:
 
 
 def tests(items: pd.DataFrame) -> pd.DataFrame:
+    """미리 정한 조건 비교를 검정한다.
+
+    정확성은 문항별 평균 차이의 Wilcoxon 검정, 날조 비율은 McNemar 검정이다.
+
+    Args:
+        items: ``by_item`` 결과.
+
+    Returns:
+        범위·지표·비교마다 한 행. p값은 같은 범위·지표 안에서 Holm 보정한다.
+    """
     rows = []
     for scope in ("all", "in_scope"):
         it = items if scope == "all" else items[items.scope == "in_scope"]
@@ -308,6 +372,17 @@ def tests(items: pd.DataFrame) -> pd.DataFrame:
 
 
 def kappa(a: np.ndarray, b: np.ndarray, cats: list[int], quadratic: bool) -> float:
+    """두 평가자 사이의 일치도(Cohen's kappa 또는 2차 가중 kappa)를 구한다.
+
+    Args:
+        a: 평가자 1의 값.
+        b: 평가자 2의 값.
+        cats: 가능한 값 목록.
+        quadratic: 순서형 점수면 True(QWK).
+
+    Returns:
+        kappa. 계산할 수 없으면 NaN.
+    """
     k = len(cats)
     idx = {c: i for i, c in enumerate(cats)}
     obs = np.zeros((k, k))
@@ -322,6 +397,16 @@ def kappa(a: np.ndarray, b: np.ndarray, cats: list[int], quadratic: bool) -> flo
 
 
 def fleiss(r: pd.DataFrame, col: str, cats: list[int]) -> tuple[float, int]:
+    """모든 평가자가 평가한 단위로 Fleiss' kappa를 구한다.
+
+    Args:
+        r: ``load_ratings`` 결과.
+        col: 평가 열(``accuracy`` 또는 ``response_type``).
+        cats: 가능한 값 목록.
+
+    Returns:
+        (kappa, 사용한 단위 수).
+    """
     units = r.groupby(["question_id", "model"])[col].apply(list)
     n = units.map(len).max()
     units = units[units.map(len) == n]
@@ -335,6 +420,14 @@ def fleiss(r: pd.DataFrame, col: str, cats: list[int]) -> tuple[float, int]:
 
 
 def agreement(r: pd.DataFrame) -> pd.DataFrame:
+    """평가자 쌍별 kappa와 전체 Fleiss' kappa를 조건별로 계산한다.
+
+    Args:
+        r: ``load_ratings`` 결과.
+
+    Returns:
+        조건·지표·평가자 쌍마다 한 행.
+    """
     rows = []
     specs = (("accuracy", [1, 2, 3, 4, 5], True), ("response_type", list(TYPES), False))
     for group, sub in [("all", r), *((SHORT[m], r[r.model == m]) for m in CONDITIONS)]:
@@ -373,6 +466,12 @@ def agreement(r: pd.DataFrame) -> pd.DataFrame:
 
 
 def analyze(dataset_path: Path, out_dir: Path) -> None:
+    """평가 결과를 분석해 ``student_human_*.csv`` 네 개를 만든다.
+
+    Args:
+        dataset_path: 평가셋(범위 밖 문항 판정에 쓴다).
+        out_dir: ``ratings/``와 키 파일이 있는 폴더. 결과도 여기에 쓴다.
+    """
     dataset = json.loads(dataset_path.read_text(encoding="utf-8"))
     scope_of = {
         it["question_id"]: "out_of_scope"
@@ -410,6 +509,7 @@ def analyze(dataset_path: Path, out_dir: Path) -> None:
 
 
 def main() -> None:
+    """명령(sheet, analyze)을 실행한다."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

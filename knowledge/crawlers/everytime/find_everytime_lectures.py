@@ -1,7 +1,7 @@
-"""Search official course names using a manually authenticated browser.
+"""직접 로그인한 브라우저로 에브리타임에서 공식 과목명과 일치하는 강의 링크를 찾는다.
 
-Selectors must be taken from the real search screen; no private API is used.
-Results are candidates, not verified course/professor matches.
+로그인 정보·쿠키는 읽지 않는다. 접근 제한이나 인증 알림이 뜨면 재시도하지 않고 멈춘다.
+검색 결과는 과목마다 저장해 중간에 멈춰도 이어서 진행한다.
 """
 
 import argparse
@@ -26,10 +26,12 @@ if not DEFAULT_COURSES.exists():
 
 
 def read_json(path):
+    """JSON 파일을 읽는다(BOM 허용)."""
     return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def save_json(path, data):
+    """JSON을 임시 파일에 쓴 뒤 바꿔치기해 저장한다."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -38,10 +40,24 @@ def save_json(path, data):
 
 
 def normalized(value):
+    """비교용으로 유니코드(NFKC)를 맞추고 공백을 지우고 대소문자를 무시한다."""
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value)).casefold()
 
 
 def load_courses(path, include_other=False, selected=None):
+    """검색할 과목 목록을 읽는다.
+
+    Args:
+        path: 과목 목록 JSON.
+        include_other: 전공 외 과목도 넣을지.
+        selected: 이 과목코드만 검색할지.
+
+    Returns:
+        과목코드·과목명·검색어 목록.
+
+    Raises:
+        ValueError: 과목코드가 겹치거나, 검색어가 없거나, 선택한 과목이 없을 때.
+    """
     courses = read_json(path)["courses"]
     result = []
     seen = set()
@@ -72,6 +88,15 @@ def load_courses(path, include_other=False, selected=None):
 
 
 def candidate(link, search_url):
+    """검색 결과 링크가 에브리타임 강의 페이지면 후보로 만든다.
+
+    Args:
+        link: ``href``·텍스트가 담긴 링크.
+        search_url: 상대 경로를 풀 기준 URL.
+
+    Returns:
+        강의 ID·URL·링크 글자(미검증 표시). 강의 페이지가 아니면 None.
+    """
     url = urljoin(search_url, link["href"])
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.hostname not in ("everytime.kr", "www.everytime.kr"):
@@ -90,6 +115,7 @@ def candidate(link, search_url):
 
 def fingerprint(course, config):
     # Change the resume key whenever candidate-matching rules change.
+    """과목과 검색 설정의 해시. 일치 규칙이 바뀌면 이전 결과를 다시 검색하게 한다."""
     return hashlib.sha256(
         json.dumps(
             [course, config, "exact-title-v4-scroll"], sort_keys=True, ensure_ascii=False
@@ -98,6 +124,7 @@ def fingerprint(course, config):
 
 
 def search_url(query):
+    """과목명 검색 URL을 만든다."""
     return "https://everytime.kr/lecture/search?" + urlencode(
         {"keyword": query, "condition": "name"}
     )
@@ -108,13 +135,18 @@ class SearchSessionError(RuntimeError):
 
 
 class DialogMonitor:
-    """Handle dialogs explicitly instead of the driver's unhandled auto-close."""
+    """브라우저 알림 창을 기록하고 닫는다. 알림이 뜨면 검색을 멈추는 데 쓴다."""
 
     def __init__(self):
         self.events = []
 
     def handle(self, dialog):
         # Never read prompt defaults, login fields or cookies.
+        """알림 내용을 기록하고 닫는다. 입력창 기본값이나 쿠키는 읽지 않는다.
+
+        Args:
+            dialog: Playwright 알림 객체.
+        """
         event = {"type": dialog.type, "message": dialog.message[:500]}
         self.events.append(event)
         print(f"브라우저 알림 [{event['type']}]: {event['message']}", flush=True)
@@ -129,6 +161,11 @@ class DialogMonitor:
         # Report errors from the main control flow, never the event callback.
 
     def check(self):
+        """알림이 떴었으면 검색을 멈춘다.
+
+        Raises:
+            SearchSessionError: 알림이 하나라도 기록됐을 때.
+        """
         if self.events:
             raise SearchSessionError(
                 "사이트 알림이 표시되어 검색을 중단합니다. 위 알림 내용을 확인하세요. "
@@ -137,6 +174,7 @@ class DialogMonitor:
 
 
 def close_search_context(context):
+    """브라우저를 닫는다. 이미 다른 오류로 끝나는 중이면 정리 오류는 출력만 한다."""
     original_error = sys.exc_info()[0] is not None
     try:
         context.close()
@@ -148,6 +186,22 @@ def close_search_context(context):
 
 def search_direct(page, query, config, timeout, max_scrolls):
     # A full document navigation gives each query a fresh results page.
+    """검색 URL로 바로 이동해 결과를 끝까지 스크롤하며 후보를 모은다.
+
+    Args:
+        page: Playwright 페이지.
+        query: 검색어.
+        config: 검색 설정.
+        timeout: 최대 대기 시간(ms).
+        max_scrolls: 최대 스크롤 횟수.
+
+    Returns:
+        후보 목록과 결과 상태.
+
+    Raises:
+        SearchSessionError: 접근 제한 응답, 브라우저 종료, 로그인 화면 이동이 있을 때.
+        RuntimeError: 검색 화면이 예상과 다를 때.
+    """
     response = page.goto(search_url(query), wait_until="domcontentloaded")
     if response is not None and response.status in (401, 403, 429):
         raise SearchSessionError(f"검색 접근 제한 응답({response.status}). 실행을 중단합니다.")
@@ -252,6 +306,14 @@ def search_direct(page, query, config, timeout, max_scrolls):
 
 
 def build_course_groups(course_states):
+    """같은 과목명의 강좌들을 한 묶음으로 모은다(과목코드·교수 목록).
+
+    Args:
+        course_states: 과목코드 → 검색 상태.
+
+    Returns:
+        정규화한 과목명 → 묶음.
+    """
     groups = {}
     for state in course_states.values():
         name = state.get("course_name", "").strip()
@@ -273,6 +335,17 @@ def build_course_groups(course_states):
 
 
 def read_config(path):
+    """검색 설정 JSON을 읽고 모드에 필요한 키가 있는지 확인한다.
+
+    Args:
+        path: 설정 파일.
+
+    Returns:
+        설정 dict.
+
+    Raises:
+        ValueError: 필요한 키가 없거나 search_url이 에브리타임 검색 화면이 아닐 때.
+    """
     config = read_json(path)
     keys = (
         ("search_url",)
@@ -289,6 +362,21 @@ def read_config(path):
 
 
 def search(page, query, config, timeout, max_scrolls):
+    """설정 모드에 따라 검색한다(URL 직접 이동 또는 검색창 입력).
+
+    Args:
+        page: Playwright 페이지.
+        query: 검색어.
+        config: 검색 설정.
+        timeout: 최대 대기 시간(ms).
+        max_scrolls: 최대 스크롤 횟수.
+
+    Returns:
+        후보 목록과 결과 상태.
+
+    Raises:
+        RuntimeError: 로그인이 풀렸거나, 선택자가 맞지 않거나, 결과를 확인하지 못했을 때.
+    """
     if config.get("mode") == "direct_url":
         return search_direct(page, query, config, timeout, max_scrolls)
     page.goto(config["search_url"], wait_until="domcontentloaded")
@@ -346,6 +434,14 @@ def search(page, query, config, timeout, max_scrolls):
 
 
 def main(argv=None):
+    """과목마다 에브리타임 강의 후보를 찾아 저장한다.
+
+    Args:
+        argv: 인자 목록. None이면 ``sys.argv``.
+
+    Returns:
+        종료 코드.
+    """
     parser = argparse.ArgumentParser(description="경북대 과목 목록으로 에타 강의 링크 후보 검색")
     parser.add_argument("--courses", type=Path, default=DEFAULT_COURSES)
     parser.add_argument("--config", type=Path, default=HERE / "search_config.json")

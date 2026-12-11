@@ -6,8 +6,7 @@ evaluate.py는 실행할 때마다 *_condition_summary.csv를 덮어쓴다. 그�
 
 사용법 (four-leaf-AI/에서):
     # 이미 있는 요약 CSV를 실행 기록으로 남기기
-    python eval/tracking.py record --summary eval/student_condition_summary.csv \\
-        --name "v3 60문항" --date 2026-11-07
+    python eval/tracking.py record --summary eval/student_condition_summary.csv --name "v3 60문항" --date 2026-11-07
     # 프런트엔드 /results 페이지용 JSON 만들기
     python eval/tracking.py export --out ../four-leaf-frontend/src/data/results.json
 """
@@ -55,11 +54,13 @@ HUMAN_FIELDS = [
 
 
 def _read(path: Path) -> list[dict[str, str]]:
+    """CSV를 dict 목록으로 읽는다(BOM 허용)."""
     with path.open(encoding="utf-8-sig", newline="") as f:
         return list(csv.DictReader(f))
 
 
 def _num(value: str | None) -> float | None:
+    """문자열을 소수 넷째 자리까지의 숫자로 바꾼다. 비었거나 숫자가 아니면 None."""
     try:
         return round(float(value), 4) if value not in (None, "") else None
     except ValueError:
@@ -67,6 +68,7 @@ def _num(value: str | None) -> float | None:
 
 
 def _git_commit() -> str | None:
+    """현재 커밋의 짧은 해시. git이 없으면 None."""
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -202,6 +204,7 @@ def export(out: Path, summary_csv: Path, tests_csv: Path) -> dict:
 
 
 def main() -> None:
+    """명령(record, export)을 실행한다."""
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
