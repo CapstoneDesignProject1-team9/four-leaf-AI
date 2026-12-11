@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -667,6 +668,20 @@ class NoticeRagChain:
         if retrieval.note:
             answer = f"{retrieval.note}\n\n{answer}"
         return {"result": answer, "source_documents": retrieval.documents}
+
+    def stream(self, question: str, retrieval: Retrieval) -> Iterator[str]:
+        """답변을 생성되는 대로 조각내어 돌려준다. 기준 학기 안내(``retrieval.note``)는 붙이지 않는다.
+
+        Args:
+            question: 학생 질문.
+            retrieval: 미리 검색한 결과.
+
+        Yields:
+            답변 조각.
+        """
+        for chunk in self.llm.stream(build_prompt(question, retrieval.documents)):
+            if chunk.content:
+                yield str(chunk.content)
 
 
 def _served_model_names() -> set[str]:
