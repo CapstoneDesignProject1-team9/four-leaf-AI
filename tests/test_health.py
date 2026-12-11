@@ -498,3 +498,100 @@ def test_chat_returns_503_when_llm_server_stays_cold(client):
     assert response.status_code == 503
     assert response.json()["detail"] == "AI 모델을 준비하고 있어요. 1~2분 후 다시 질문해 주세요."
     mocks["fail"].assert_called_once()
+
+
+def _stream(test_client, message="질문", **extra):
+    import json
+
+    response = test_client.post("/api/v1/tutor/chat/stream", json={"message": message, **extra})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    return [json.loads(line) for line in response.text.splitlines() if line]
+
+
+def _plain_retrieval(mocks, documents=()):
+    mocks["retrieve"].return_value.note = None
+    mocks["retrieve"].return_value.documents = list(documents)
+
+
+def test_chat_stream_sends_pieces_then_done(client):
+    test_client, mocks = client
+    _plain_retrieval(mocks)
+    mocks["builder"].return_value.stream.return_value = iter(["수강신청은 ", "2월입니다."])
+
+    events = _stream(test_client, session_id="s1")
+
+    assert [e["text"] for e in events if e["type"] == "delta"] == ["수강신청은 ", "2월입니다."]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["answer"] == "수강신청은 2월입니다."
+    assert events[-1]["session_id"] == "s1"
+    assert mocks["complete"].call_args.kwargs["answer"] == "수강신청은 2월입니다."
+    mocks["builder"].return_value.invoke.assert_not_called()
+
+
+def test_chat_stream_puts_term_note_first(client):
+    test_client, mocks = client
+    _plain_retrieval(mocks)
+    mocks["retrieve"].return_value.note = "2026학년도 1학기 기준입니다."
+    mocks["builder"].return_value.stream.return_value = iter(["답"])
+
+    events = _stream(test_client)
+
+    assert events[0] == {"type": "delta", "text": "2026학년도 1학기 기준입니다.\n\n"}
+    assert events[-1]["answer"] == "2026학년도 1학기 기준입니다.\n\n답"
+
+
+def test_chat_stream_clarification_is_single_done(client):
+    test_client, mocks = client
+    mocks["clarify"].return_value = ("어느 학기 기준으로 알려드릴까요?", ["2026학년도 1학기"])
+
+    events = _stream(test_client)
+
+    assert len(events) == 1
+    assert events[0]["type"] == "done"
+    assert events[0]["options"] == ["2026학년도 1학기"]
+    mocks["builder"].return_value.stream.assert_not_called()
+
+
+def test_chat_stream_requirement_question_waits_for_full_answer(client):
+    """졸업요건 질문은 LoRA 거절 시 기반 모델로 바꿔야 하므로 조각 없이 완성된 답만 보낸다."""
+    test_client, mocks = client
+    _plain_retrieval(mocks, [MagicMock(page_content="졸업요건", metadata={"url": "u"})])
+    with (
+        patch("app.api.v1.chat.is_requirement_question", return_value=True),
+        patch("app.api.v1.chat.clarify_question", return_value=None),
+        patch("app.api.v1.chat.resolve_model_name", return_value="student-lora"),
+    ):
+        events = _stream(test_client, message="졸업요건 알려줘")
+
+    assert [e["type"] for e in events] == ["done"]
+    assert events[0]["answer"] == "테스트 답변"
+    mocks["builder"].return_value.stream.assert_not_called()
+
+
+def test_chat_stream_retries_while_llm_server_wakes_up(client):
+    test_client, mocks = client
+    _plain_retrieval(mocks)
+    mocks["builder"].return_value.stream.side_effect = [
+        RuntimeError("no upstreams available"),
+        iter(["깨어난 뒤 답변"]),
+    ]
+    with patch("app.api.v1.chat.time.sleep") as sleep:
+        events = _stream(test_client)
+
+    assert events[-1]["answer"] == "깨어난 뒤 답변"
+    sleep.assert_called_once()
+
+
+def test_chat_stream_failure_sends_error_event(client):
+    test_client, mocks = client
+    _plain_retrieval(mocks)
+    mocks["builder"].return_value.stream.side_effect = RuntimeError("internal-test-error")
+
+    events = _stream(test_client)
+
+    assert events == [
+        {"type": "error", "status": 500, "detail": "AI 튜터 응답 생성 중 오류가 발생했습니다."}
+    ]
+    mocks["fail"].assert_called_once()
+    mocks["complete"].assert_not_called()

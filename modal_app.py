@@ -8,6 +8,7 @@ API는 OpenAI 호환이다. 요청의 ``model``에 ``meta-llama/Llama-3.1-8B-Ins
     modal deploy modal_app.py
 """
 
+import os
 import subprocess
 import time
 
@@ -46,8 +47,10 @@ vllm_image = (
     memory=24576,
     startup_timeout=1200,
     scaledown_window=300,
-    # Scale to zero when idle; the first request after idle waits for a cold start.
-    min_containers=0,
+    # 평소엔 0(쉬면 꺼짐, 다음 첫 요청은 콜드 스타트로 수 분 대기). 시연 때만
+    # MODAL_MIN_CONTAINERS=1 modal deploy modal_app.py 로 켜 두고, 끝나면 0으로 다시 배포한다.
+    # 1이면 GPU 한 대 요금이 쉬는 동안에도 계속 나간다.
+    min_containers=int(os.environ.get("MODAL_MIN_CONTAINERS", "0")),
     max_containers=1,
     target_concurrency=1,
     port=PORT,
