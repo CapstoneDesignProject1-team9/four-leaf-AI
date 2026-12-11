@@ -2,7 +2,7 @@
 
 Four-Leaf의 AI 서비스 저장소입니다. 경북대학교 컴퓨터학부 공지사항과 강의계획서를 검색해서 학생 질문에 답하는 **AI 튜터**와, 학생 질문 기록을 분석해 주는 교수자용 **AI 어드바이저** API를 제공합니다.
 
-- **AI 튜터** (`POST /api/v1/tutor/chat`): 질문에서 학기·학번·졸업 시기를 해석하고, 벡터 검색(BGE-M3)과 키워드 검색(BM25)을 합쳐 기준 학기 공지를 찾습니다. 답변은 Modal에서 vLLM으로 서빙하는 Llama 3.1 8B + RAFT LoRA가 만듭니다. 학기나 분반이 애매하면 선택지(`options`)와 함께 되묻습니다.
+- **AI 튜터** (`POST /api/v1/tutor/chat`): 질문에서 학기·학번·졸업 시기를 해석하고, 벡터 검색(BGE-M3)과 키워드 검색(BM25)을 합쳐 기준 학기 공지를 찾습니다. 답변은 Modal에서 vLLM으로 서빙하는 Llama 3.1 8B + RAFT LoRA가 만듭니다. 학기나 분반이 애매하면 선택지(`options`)와 함께 되묻습니다. `POST /api/v1/tutor/chat/stream`은 같은 답변을 생성되는 대로 NDJSON(`delta`/`done`/`error`)으로 보냅니다.
 - **AI 어드바이저** (`POST /api/v1/advisor/ask`): 최근 4개월 학생 질문(PostgreSQL `chat_logs`)을 Claude가 묶고 분석해서 교수자 질문에 답합니다. 많이 나온 질문, 어려워하는 부분, 리포트, 퀴즈·시험문제를 만들 수 있습니다.
 
 ```text
@@ -214,6 +214,7 @@ modal deploy modal_app.py
 
 - `--p-oracle 0.9`는 학습 예시의 약 10%를 "자료에 답이 없음" 예시로 만듭니다. 이 비율을 높이면 답할 수 있는 질문도 거절하는 경향이 커집니다.
 - LoRA rank는 Modal vLLM의 `--max-lora-rank`(16)를 넘으면 서빙할 수 없습니다.
+- Modal은 5분 동안 요청이 없으면 꺼지고, 다음 첫 질문은 서버가 켜질 때까지 2~6분 걸립니다. 시연처럼 바로 답해야 할 때는 `MODAL_MIN_CONTAINERS=1 modal deploy modal_app.py`로 한 대를 계속 켜 두고, 끝나면 `modal deploy modal_app.py`로 되돌리세요. 켜 두는 동안 GPU 요금이 계속 나갑니다.
 - 평가 방법과 결과는 [eval/README.md](eval/README.md)에 있습니다.
 
 ## 5. 테스트
