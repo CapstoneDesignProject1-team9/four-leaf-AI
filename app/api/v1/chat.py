@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from langchain_core.documents import Document
@@ -24,6 +25,7 @@ from app.chains.rag_chain import (
     is_refusal,
     resolve_model_name,
     retrieve,
+    vllm_proxy_headers,
 )
 from app.chains.semester import parse_question
 from app.core.config import settings
@@ -39,6 +41,8 @@ from app.storage.chat_logs import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+# 서버 깨우기 확인은 켜져 있는지만 보므로 짧게 끊는다.
+WARMUP_TIMEOUT_S = 5.0
 COLD_START_DETAIL = "AI 모델을 준비하고 있어요. 1~2분 후 다시 질문해 주세요."
 # 분반을 되물은 데 대한 답: 강좌번호, N분반, 교수 이름
 _SECTION_REPLY = re.compile(r"[A-Z]{4}\d{4}-\d{3}|\d+\s*분반|교수")
@@ -345,3 +349,23 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/warmup")
+def warmup() -> dict[str, bool]:
+    """LLM 서버가 켜져 있는지 확인한다. 꺼져 있으면 이 요청이 Modal 컨테이너를 깨우기 시작한다.
+
+    채팅 화면을 열 때 불러, 학생이 질문을 입력하는 동안 서버가 켜지게 한다.
+
+    Returns:
+        ``{"ready": bool}``. 서버가 응답하면 True, 켜지는 중이거나 연결할 수 없으면 False.
+    """
+    try:
+        response = httpx.get(
+            f"{settings.VLLM_BASE_URL.rstrip('/')}/v1/models",
+            headers=vllm_proxy_headers(),
+            timeout=WARMUP_TIMEOUT_S,
+        )
+    except httpx.HTTPError:
+        return {"ready": False}
+    return {"ready": response.is_success}

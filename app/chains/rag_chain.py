@@ -692,6 +692,13 @@ def _served_model_names() -> set[str]:
     return {settings.VLLM_BASE_MODEL, *adapters}
 
 
+def vllm_proxy_headers() -> dict[str, str] | None:
+    """Modal 프록시 인증 헤더. 키가 설정되지 않았으면 None."""
+    if settings.VLLM_PROXY_KEY and settings.VLLM_PROXY_SECRET:
+        return {"Modal-Key": settings.VLLM_PROXY_KEY, "Modal-Secret": settings.VLLM_PROXY_SECRET}
+    return None
+
+
 def resolve_model_name(model_name: str | None = None) -> str:
     """실제로 쓸 모델 이름을 정한다.
 
@@ -723,15 +730,12 @@ def build_rag_chain(model_name: str | None = None) -> NoticeRagChain:
     served_model = resolve_model_name(model_name)
     if served_model not in _served_model_names():
         raise ValueError(f"vLLM에 등록되지 않은 모델입니다: {served_model}")
-    headers = None
-    if settings.VLLM_PROXY_KEY and settings.VLLM_PROXY_SECRET:
-        headers = {"Modal-Key": settings.VLLM_PROXY_KEY, "Modal-Secret": settings.VLLM_PROXY_SECRET}
     return NoticeRagChain(
         ChatOpenAI(
             model=served_model,
             base_url=f"{settings.VLLM_BASE_URL.rstrip('/')}/v1",
             api_key=settings.VLLM_API_KEY,
-            default_headers=headers,
+            default_headers=vllm_proxy_headers(),
             temperature=0.0,
             max_tokens=settings.VLLM_MAX_TOKENS,
             frequency_penalty=settings.VLLM_FREQUENCY_PENALTY,
