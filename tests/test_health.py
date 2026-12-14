@@ -595,3 +595,26 @@ def test_chat_stream_failure_sends_error_event(client):
     ]
     mocks["fail"].assert_called_once()
     mocks["complete"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "ready"),
+    [(MagicMock(is_success=True), True), (MagicMock(is_success=False), False)],
+)
+def test_warmup_reports_llm_server_state(client, outcome, ready):
+    test_client, _ = client
+    with patch("app.api.v1.chat.httpx.get", return_value=outcome) as get:
+        response = test_client.get("/api/v1/tutor/warmup")
+
+    assert response.json() == {"ready": ready}
+    assert get.call_args.args[0].endswith("/v1/models")
+
+
+def test_warmup_is_not_ready_when_unreachable(client):
+    import httpx
+
+    test_client, _ = client
+    with patch("app.api.v1.chat.httpx.get", side_effect=httpx.ConnectError("down")):
+        response = test_client.get("/api/v1/tutor/warmup")
+
+    assert response.json() == {"ready": False}
