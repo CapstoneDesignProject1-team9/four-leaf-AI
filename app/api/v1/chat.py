@@ -221,6 +221,7 @@ def _complete(
             content=doc.page_content[:200],
             source=doc.metadata.get("url", "unknown"),
             category=doc.metadata.get("source_type"),
+            title=doc.metadata.get("title") or None,
         )
         for doc in first.values()
     ]

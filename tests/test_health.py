@@ -82,6 +82,7 @@ def test_chat_saves_question_and_answer(client):
     data = response.json()
     assert data["answer"] == answer
     assert data["sources"][0]["source"] == "https://example.com/notice/1"
+    assert data["sources"][0]["title"] is None  # 제목 메타데이터가 없으면 비운다
     mocks["create"].assert_called_once_with(question=question, session_id="s1")
     mocks["complete"].assert_called_once()
     args, kwargs = mocks["complete"].call_args
@@ -677,7 +678,12 @@ def test_sources_show_each_document_once_in_rank_order():
         return Document(page_content=text, metadata={"url": url, "source_type": "notice"})
 
     def syllabus(code):
-        md = {"url": "https://knu/syllabus", "source_type": "syllabus", "course_code": code}
+        md = {
+            "url": "https://knu/syllabus",
+            "source_type": "syllabus",
+            "course_code": code,
+            "title": "컴퓨터구조",
+        }
         return Document(page_content=code, metadata=md)
 
     docs = [
@@ -695,3 +701,4 @@ def test_sources_show_each_document_once_in_rank_order():
         "COMP0001-002",
         "공지2",
     ]
+    assert response.sources[1].title == "컴퓨터구조"
