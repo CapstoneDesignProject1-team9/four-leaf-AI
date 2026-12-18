@@ -112,16 +112,30 @@ class BgeM3Embedder:
             길이 1로 정규화한 1024차원 벡터.
 
         Raises:
+            ValueError: 질문이 모델 입력 길이를 넘을 때.
+        """
+        return self.embed_queries([query])[0]
+
+    def embed_queries(self, queries: list[str]) -> list[list[float]]:
+        """여러 질문을 한 번에 임베딩한다. 따로 부를 때보다 거의 질문 수만큼 빠르다.
+
+        Args:
+            queries: 질문 문장들.
+
+        Returns:
+            질문 순서대로 길이 1로 정규화한 1024차원 벡터.
+
+        Raises:
             ValueError: 질문이 모델 입력 길이를 넘을 때. 잘라서 임베딩하면 뜻이 바뀌므로 막는다.
         """
         self.load()
         assert self.model is not None
-        tokens = self.model.tokenizer(query, truncation=False)["input_ids"]
-        if len(tokens) > self.model.max_seq_length:
-            raise ValueError("질문이 BGE-M3 입력 길이를 초과했습니다.")
+        for ids in self.model.tokenizer(queries, truncation=False)["input_ids"]:
+            if len(ids) > self.model.max_seq_length:
+                raise ValueError("질문이 BGE-M3 입력 길이를 초과했습니다.")
         return self.model.encode(
-            [query], normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
-        )[0].tolist()
+            queries, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
+        ).tolist()
 
 
 @dataclass
@@ -258,38 +272,48 @@ def _ready() -> tuple[Any, Any | None, BgeM3Embedder]:
 # ── 후보 검색 ─────────────────────────────────────────────
 
 
-def _search_collection(collection: Any, vector: list[float], top_k: int) -> list[Document]:
-    """컬렉션 하나에서 활성 청크를 cosine 거리순으로 검색한다."""
+def _search_collection(
+    collection: Any, vectors: list[list[float]], top_k: int
+) -> list[list[Document]]:
+    """컬렉션 하나에서 벡터마다 활성 청크를 cosine 거리순으로 검색한다(조회 한 번)."""
     result = collection.query(
-        query_embeddings=[vector],
+        query_embeddings=vectors,
         n_results=min(top_k, int(collection.metadata["active_chunks"])),
         where={"active": True},
         include=["documents", "metadatas", "distances"],
     )
     return [
-        Document(page_content=text, metadata={**metadata, "distance": float(distance)})
-        for text, metadata, distance in zip(
-            result["documents"][0], result["metadatas"][0], result["distances"][0]
+        [
+            Document(page_content=text, metadata={**metadata, "distance": float(distance)})
+            for text, metadata, distance in zip(texts, metadatas, distances)
+        ]
+        for texts, metadatas, distances in zip(
+            result["documents"], result["metadatas"], result["distances"]
         )
     ]
 
 
-def search_candidates(vector: list[float]) -> list[Document]:
+def search_candidates(*vectors: list[float]) -> list[Document]:
     """두 컬렉션에서 학기 필터 전 후보를 가져온다.
 
     두 컬렉션은 같은 BGE-M3(정규화) 임베딩과 cosine 공간을 쓰므로 거리를 그대로 비교한다.
+    벡터가 여러 개면 컬렉션마다 한 번에 조회하고 결과를 합친다.
 
     Args:
-        vector: 질문 임베딩.
+        *vectors: 질문 임베딩들.
 
     Returns:
-        cosine 거리순 후보. 메타데이터에 ``distance``가 붙는다.
+        cosine 거리순 후보. 메타데이터에 ``distance``가 붙는다. 벡터가 여러 개면 같은 청크는
+        가장 가까운 거리 하나만 남긴다.
     """
     notice_collection, syllabi_collection, _ = _ready()
     n = settings.RAG_TOP_K * CANDIDATE_FACTOR
-    candidates = _search_collection(notice_collection, vector, n)
+    found = _search_collection(notice_collection, list(vectors), n)
     if syllabi_collection is not None:
-        candidates.extend(_search_collection(syllabi_collection, vector, n))
+        found += _search_collection(syllabi_collection, list(vectors), n)
+    if len(vectors) > 1:
+        return merge_candidates(*found)
+    candidates = [doc for docs in found for doc in docs]
     candidates.sort(key=lambda d: d.metadata["distance"])
     return candidates
 
@@ -347,11 +371,12 @@ def gather_candidates(question: str, target: Term, explicit: bool) -> list[Docum
         학기 필터 전 후보(RRF 순).
     """
     _, _, embedder = _ready()
-    vector = embedder.embed_query(question)
-    dense = search_candidates(vector)
-    if not explicit:
-        with_term = search_candidates(embedder.embed_query(f"{question} {target.label()}"))
-        dense = merge_candidates(dense, with_term)
+    if explicit:
+        vector = embedder.embed_query(question)
+        dense = search_candidates(vector)
+    else:
+        vector, with_term = embedder.embed_queries([question, f"{question} {target.label()}"])
+        dense = search_candidates(vector, with_term)
     return fuse_rankings(dense, _lexical_candidates(question, vector, target, explicit))
 
 

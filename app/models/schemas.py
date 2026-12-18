@@ -22,6 +22,7 @@ class SourceDocument(BaseModel):
     content: str
     source: str
     category: str | None = None
+    title: str | None = Field(default=None, description="공지 제목 또는 강의계획서 과목명")
 
 
 class ChatResponse(BaseModel):

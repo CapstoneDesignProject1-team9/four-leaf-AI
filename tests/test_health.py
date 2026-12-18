@@ -24,6 +24,7 @@ def client():
         patch("app.api.v1.chat.retrieve") as mock_retrieve,
         patch("app.api.v1.chat.clarify", return_value=None) as mock_clarify,
         patch("app.api.v1.chat.pending_clarification", return_value=None) as mock_pending,
+        patch("app.api.v1.advisor.count_recent_questions", return_value=4),
     ):
         from app.main import app
 
@@ -81,6 +82,7 @@ def test_chat_saves_question_and_answer(client):
     data = response.json()
     assert data["answer"] == answer
     assert data["sources"][0]["source"] == "https://example.com/notice/1"
+    assert data["sources"][0]["title"] is None  # 제목 메타데이터가 없으면 비운다
     mocks["create"].assert_called_once_with(question=question, session_id="s1")
     mocks["complete"].assert_called_once()
     args, kwargs = mocks["complete"].call_args
@@ -618,3 +620,85 @@ def test_warmup_is_not_ready_when_unreachable(client):
         response = test_client.get("/api/v1/tutor/warmup")
 
     assert response.json() == {"ready": False}
+
+
+def test_advisor_reports_true_total_when_question_limit_applies(client):
+    """가져온 질문(개수 제한)보다 전체가 많으면 전체 수를 따로 세서 알려준다."""
+    test_client, _ = client
+    raw = {"topic": None, "groups": [{"label": "캐시", "question_ids": [1, 2]}]}
+    with (
+        patch("app.api.v1.advisor.purge_expired_chat_logs"),
+        patch("app.api.v1.advisor.fetch_recent_questions", return_value=_questions()),
+        patch("app.api.v1.advisor.count_recent_questions", return_value=250),
+        patch("app.api.v1.advisor.group_with_claude", new=AsyncMock(return_value=raw)),
+        patch(
+            "app.api.v1.advisor.write_answer_with_claude", new=AsyncMock(return_value="답")
+        ) as write,
+    ):
+        response = test_client.post("/api/v1/advisor/ask", json={"question": "리포트 써줘"})
+
+    assert response.json()["total_count"] == 250
+    assert write.await_args.args[2:] == (250, None, 4)
+
+
+def test_chat_stream_marks_log_when_client_disconnects(client):
+    """답변 도중 연결이 끊기면(생성기 close) 기록을 실패로 표시한다."""
+    from app.api.v1.chat import chat_stream
+    from app.models.schemas import ChatRequest
+
+    _, mocks = client
+    _plain_retrieval(mocks)
+    mocks["builder"].return_value.stream.return_value = iter(["조각1", "조각2"])
+
+    events = chat_stream(ChatRequest(message="질문")).body_iterator
+    # Starlette는 동기 생성기를 비동기로 감싼다. 첫 조각만 받고 연결을 끊는다.
+    import asyncio
+
+    async def first_then_close():
+        first = await events.__anext__()
+        await events.aclose()
+        return first
+
+    assert "조각1" in asyncio.run(first_then_close())
+    import gc
+
+    gc.collect()
+    mocks["fail"].assert_called_once_with(7, error="client disconnected")
+    mocks["complete"].assert_not_called()
+
+
+def test_sources_show_each_document_once_in_rank_order():
+    """한 공지의 청크가 둘이면 출처는 하나, 강의계획서는 URL이 같아도 강좌별로 따로 보여준다."""
+    from langchain_core.documents import Document
+
+    from app.api.v1.chat import _complete
+    from app.models.schemas import ChatRequest
+
+    def notice(url, text):
+        return Document(page_content=text, metadata={"url": url, "source_type": "notice"})
+
+    def syllabus(code):
+        md = {
+            "url": "https://knu/syllabus",
+            "source_type": "syllabus",
+            "course_code": code,
+            "title": "컴퓨터구조",
+        }
+        return Document(page_content=code, metadata=md)
+
+    docs = [
+        notice("u1", "공지1-가"),
+        syllabus("COMP0001-001"),
+        notice("u1", "공지1-나"),
+        syllabus("COMP0001-002"),
+        notice("u2", "공지2"),
+    ]
+    response = _complete(ChatRequest(message="질문"), None, "답", "m", docs)
+
+    assert [s.content for s in response.sources] == [
+        "공지1-가",
+        "COMP0001-001",
+        "COMP0001-002",
+        "공지2",
+    ]
+    assert response.sources[1].title == "컴퓨터구조"

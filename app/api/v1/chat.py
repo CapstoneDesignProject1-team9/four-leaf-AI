@@ -25,6 +25,7 @@ from app.chains.rag_chain import (
     is_refusal,
     resolve_model_name,
     retrieve,
+    source_key,
     vllm_proxy_headers,
 )
 from app.chains.semester import parse_question
@@ -208,14 +209,21 @@ def _complete(
     model_used: str,
     documents: list[Document],
 ) -> ChatResponse:
-    """답변을 기록하고 응답을 만든다. 기록 저장이 실패해도 응답은 돌려준다."""
+    """답변을 기록하고 응답을 만든다. 기록 저장이 실패해도 응답은 돌려준다.
+
+    한 자료에서 청크를 여러 개 썼어도 출처는 자료당 하나(가장 관련 높은 청크)만 보여준다.
+    """
+    first: dict[str, Document] = {}
+    for doc in documents:
+        first.setdefault(source_key(doc), doc)
     sources = [
         SourceDocument(
             content=doc.page_content[:200],
             source=doc.metadata.get("url", "unknown"),
             category=doc.metadata.get("source_type"),
+            title=doc.metadata.get("title") or None,
         )
-        for doc in documents
+        for doc in first.values()
     ]
     if log_id is not None:
         _quietly(
@@ -336,6 +344,11 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
                     parts.append(piece)
                     yield _event("delta", text=piece)
                 answer, model_used = "".join(parts), model
+        except GeneratorExit:
+            # 학생이 답변 도중 화면을 닫았다. 기록이 대기 상태로 남지 않게 표시한다.
+            if log_id is not None:
+                _quietly("중단 기록", fail_chat_log, log_id, error="client disconnected")
+            raise
         except Exception as e:
             error = _fail(log_id, e)
             yield _event("error", status=error.status_code, detail=error.detail)
