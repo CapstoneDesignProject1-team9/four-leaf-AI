@@ -24,6 +24,7 @@ def client():
         patch("app.api.v1.chat.retrieve") as mock_retrieve,
         patch("app.api.v1.chat.clarify", return_value=None) as mock_clarify,
         patch("app.api.v1.chat.pending_clarification", return_value=None) as mock_pending,
+        patch("app.api.v1.advisor.count_recent_questions", return_value=4),
     ):
         from app.main import app
 
@@ -618,3 +619,22 @@ def test_warmup_is_not_ready_when_unreachable(client):
         response = test_client.get("/api/v1/tutor/warmup")
 
     assert response.json() == {"ready": False}
+
+
+def test_advisor_reports_true_total_when_question_limit_applies(client):
+    """가져온 질문(개수 제한)보다 전체가 많으면 전체 수를 따로 세서 알려준다."""
+    test_client, _ = client
+    raw = {"topic": None, "groups": [{"label": "캐시", "question_ids": [1, 2]}]}
+    with (
+        patch("app.api.v1.advisor.purge_expired_chat_logs"),
+        patch("app.api.v1.advisor.fetch_recent_questions", return_value=_questions()),
+        patch("app.api.v1.advisor.count_recent_questions", return_value=250),
+        patch("app.api.v1.advisor.group_with_claude", new=AsyncMock(return_value=raw)),
+        patch(
+            "app.api.v1.advisor.write_answer_with_claude", new=AsyncMock(return_value="답")
+        ) as write,
+    ):
+        response = test_client.post("/api/v1/advisor/ask", json={"question": "리포트 써줘"})
+
+    assert response.json()["total_count"] == 250
+    assert write.await_args.args[2:] == (250, None, 4)

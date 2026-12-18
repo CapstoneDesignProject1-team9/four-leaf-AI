@@ -198,6 +198,25 @@ def fetch_recent_questions(*, days: int | None, limit: int) -> list[StoredQuesti
     return [StoredQuestion(int(r[0]), r[1], r[2], r[3]) for r in rows]
 
 
+def count_recent_questions(*, days: int | None) -> int:
+    """어드바이저 분석 기간의 전체 학생 질문 수를 센다(``fetch_recent_questions``와 같은 조건).
+
+    Args:
+        days: 최근 며칠만 볼지. None이면 보관 기간 전체.
+
+    Returns:
+        질문 수. 되물은 턴은 세지 않는다.
+    """
+    query = "SELECT count(*) FROM chat_logs WHERE model_name IS DISTINCT FROM %s"
+    params: list[object] = [CLARIFY_MODEL]
+    if days is not None:
+        query += " AND created_at >= now() - make_interval(days => %s)"
+        params.append(days)
+    with _connect() as connection:
+        row = connection.execute(query, params).fetchone()
+    return int(row[0]) if row else 0
+
+
 def pending_clarification(session_id: str, *, within_minutes: int = 30) -> str | None:
     """세션의 마지막 턴이 최근에 되물은 답변이었는지 확인한다.
 

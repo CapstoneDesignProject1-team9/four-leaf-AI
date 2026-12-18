@@ -20,7 +20,12 @@ from pydantic import BaseModel, Field
 
 from app.core.config import settings
 from app.models.schemas import AdvisorAskRequest, AdvisorAskResponse, QuestionGroup
-from app.storage.chat_logs import StoredQuestion, fetch_recent_questions, purge_expired_chat_logs
+from app.storage.chat_logs import (
+    StoredQuestion,
+    count_recent_questions,
+    fetch_recent_questions,
+    purge_expired_chat_logs,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -264,6 +269,11 @@ def _period_text(days: int | None) -> str:
     )
 
 
+def _scope_text(total: int, analyzed: int) -> str:
+    """전체 질문 수와, 개수 제한으로 일부만 분석했으면 그 수를 쓴다."""
+    return f"전체 {total}건" if analyzed >= total else f"전체 {total}건 중 최근 {analyzed}건"
+
+
 def _groups_text(groups: list[QuestionGroup], examples: list[list[str]] | None = None) -> str:
     """유형별 집계를 번호 목록으로 쓴다. ``examples``가 없으면 각 유형의 대표 질문을 쓴다."""
     lines = []
@@ -275,7 +285,7 @@ def _groups_text(groups: list[QuestionGroup], examples: list[list[str]] | None =
 
 
 async def write_answer_with_claude(
-    question: str, analysis: Analysis, total: int, days: int | None
+    question: str, analysis: Analysis, total: int, days: int | None, analyzed: int | None = None
 ) -> str:
     """작업별 지침에 따라 교수자에게 보여줄 답변을 Claude로 쓴다.
 
@@ -284,6 +294,7 @@ async def write_answer_with_claude(
         analysis: 검증된 분석 결과.
         total: 분석 기간의 전체 학생 질문 수.
         days: 분석 기간(일). None이면 보관 기간 전체.
+        analyzed: 개수 제한으로 실제 분석한 질문 수. None이면 전체를 분석했다고 본다.
 
     Returns:
         답변 본문.
@@ -296,7 +307,7 @@ async def write_answer_with_claude(
         system = system.replace("{item_count}", str(analysis.item_count))
     user = (
         f"교수자 질문: {question}\n분석 기간: {_period_text(days)}\n"
-        f"기간 내 전체 학생 질문: {total}건\n주제: {analysis.topic or '전체'}\n"
+        f"기간 내 학생 질문: {_scope_text(total, total if analyzed is None else analyzed)}\n주제: {analysis.topic or '전체'}\n"
         f"관련 질문: {analysis.matched}건\n\n질문 유형별 집계와 학생 질문:\n"
         + _groups_text(analysis.groups, analysis.prompt_examples)
     )
@@ -363,14 +374,21 @@ async def ask_advisor(request: AdvisorAskRequest) -> AdvisorAskResponse:
         logger.exception("학생 질문 기록 조회 실패")
         raise HTTPException(status_code=503, detail="학생 질문 기록을 불러오지 못했습니다.")
 
-    total = len(questions)
-    if total == 0:
+    if not questions:
         return AdvisorAskResponse(
             answer=f"{_period_text(request.days)} 동안 저장된 학생 질문이 없습니다.",
             matched_count=0,
             total_count=0,
             period_days=request.days,
         )
+
+    analyzed = len(questions)
+    try:
+        # 개수 제한(ADVISOR_MAX_QUESTIONS)으로 일부만 가져왔을 수 있어 전체 수는 따로 센다.
+        total = max(await asyncio.to_thread(count_recent_questions, days=request.days), analyzed)
+    except Exception:
+        logger.exception("학생 질문 수 조회 실패 — 가져온 질문 수로 대신합니다.")
+        total = analyzed
 
     try:
         raw = await group_with_claude(request.question, questions)
@@ -386,7 +404,7 @@ async def ask_advisor(request: AdvisorAskRequest) -> AdvisorAskResponse:
         return AdvisorAskResponse(
             answer=(
                 f"{_period_text(request.days)} 동안 {subject}학생 질문을 찾지 못했습니다. "
-                f"(전체 {total}건 중)"
+                f"({_scope_text(total, analyzed)} 중)"
             ),
             task=analysis.task,
             topic=analysis.topic,
@@ -396,7 +414,9 @@ async def ask_advisor(request: AdvisorAskRequest) -> AdvisorAskResponse:
         )
 
     try:
-        answer = await write_answer_with_claude(request.question, analysis, total, request.days)
+        answer = await write_answer_with_claude(
+            request.question, analysis, total, request.days, analyzed
+        )
     except Exception:
         logger.exception("Claude 답변 생성 실패 — 집계 결과로 대신 답합니다.")
         answer = fallback_answer(analysis, request.days)
