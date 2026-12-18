@@ -664,3 +664,34 @@ def test_chat_stream_marks_log_when_client_disconnects(client):
     gc.collect()
     mocks["fail"].assert_called_once_with(7, error="client disconnected")
     mocks["complete"].assert_not_called()
+
+
+def test_sources_show_each_document_once_in_rank_order():
+    """한 공지의 청크가 둘이면 출처는 하나, 강의계획서는 URL이 같아도 강좌별로 따로 보여준다."""
+    from langchain_core.documents import Document
+
+    from app.api.v1.chat import _complete
+    from app.models.schemas import ChatRequest
+
+    def notice(url, text):
+        return Document(page_content=text, metadata={"url": url, "source_type": "notice"})
+
+    def syllabus(code):
+        md = {"url": "https://knu/syllabus", "source_type": "syllabus", "course_code": code}
+        return Document(page_content=code, metadata=md)
+
+    docs = [
+        notice("u1", "공지1-가"),
+        syllabus("COMP0001-001"),
+        notice("u1", "공지1-나"),
+        syllabus("COMP0001-002"),
+        notice("u2", "공지2"),
+    ]
+    response = _complete(ChatRequest(message="질문"), None, "답", "m", docs)
+
+    assert [s.content for s in response.sources] == [
+        "공지1-가",
+        "COMP0001-001",
+        "COMP0001-002",
+        "공지2",
+    ]
