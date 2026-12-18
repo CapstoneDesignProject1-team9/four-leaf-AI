@@ -7,7 +7,7 @@ class ChatRequest(BaseModel):
     """학생이 튜터에게 보내는 채팅 요청."""
 
     message: str = Field(..., description="사용자 메시지", min_length=1, max_length=2000)
-    session_id: str | None = Field(None, description="대화 세션 ID (멀티턴 대화용)")
+    session_id: str | None = Field(None, description="대화 세션 ID (멀티턴 대화용)", max_length=100)
     course_name: str | None = Field(
         None, description="사용하지 않음(이전 클라이언트 호환용)", max_length=200
     )
