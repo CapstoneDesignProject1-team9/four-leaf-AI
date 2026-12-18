@@ -638,3 +638,29 @@ def test_advisor_reports_true_total_when_question_limit_applies(client):
 
     assert response.json()["total_count"] == 250
     assert write.await_args.args[2:] == (250, None, 4)
+
+
+def test_chat_stream_marks_log_when_client_disconnects(client):
+    """답변 도중 연결이 끊기면(생성기 close) 기록을 실패로 표시한다."""
+    from app.api.v1.chat import chat_stream
+    from app.models.schemas import ChatRequest
+
+    _, mocks = client
+    _plain_retrieval(mocks)
+    mocks["builder"].return_value.stream.return_value = iter(["조각1", "조각2"])
+
+    events = chat_stream(ChatRequest(message="질문")).body_iterator
+    # Starlette는 동기 생성기를 비동기로 감싼다. 첫 조각만 받고 연결을 끊는다.
+    import asyncio
+
+    async def first_then_close():
+        first = await events.__anext__()
+        await events.aclose()
+        return first
+
+    assert "조각1" in asyncio.run(first_then_close())
+    import gc
+
+    gc.collect()
+    mocks["fail"].assert_called_once_with(7, error="client disconnected")
+    mocks["complete"].assert_not_called()

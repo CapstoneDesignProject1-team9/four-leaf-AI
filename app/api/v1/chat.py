@@ -336,6 +336,11 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
                     parts.append(piece)
                     yield _event("delta", text=piece)
                 answer, model_used = "".join(parts), model
+        except GeneratorExit:
+            # 학생이 답변 도중 화면을 닫았다. 기록이 대기 상태로 남지 않게 표시한다.
+            if log_id is not None:
+                _quietly("중단 기록", fail_chat_log, log_id, error="client disconnected")
+            raise
         except Exception as e:
             error = _fail(log_id, e)
             yield _event("error", status=error.status_code, detail=error.detail)
