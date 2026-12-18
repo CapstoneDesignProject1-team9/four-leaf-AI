@@ -12,7 +12,7 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, get_args
 
 from anthropic import AsyncAnthropic, transform_schema
 from fastapi import APIRouter, HTTPException
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 Task = Literal["summary", "report", "difficulty", "quiz", "exam"]
-TASKS: tuple[str, ...] = ("summary", "report", "difficulty", "quiz", "exam")
+TASKS: tuple[str, ...] = get_args(Task)
 GENERATION_TASKS = {"quiz", "exam"}
 DEFAULT_ITEMS = {"quiz": 5, "exam": 3}
 MAX_ITEMS = 20
