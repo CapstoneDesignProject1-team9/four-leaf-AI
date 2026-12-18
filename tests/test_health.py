@@ -702,3 +702,14 @@ def test_sources_show_each_document_once_in_rank_order():
         "공지2",
     ]
     assert response.sources[1].title == "컴퓨터구조"
+
+
+def test_chat_rejects_too_long_session_id(client):
+    """세션 ID는 대화 기록에 저장되므로 길이를 제한한다."""
+    test_client, mocks = client
+    response = test_client.post(
+        "/api/v1/tutor/chat", json={"message": "질문", "session_id": "s" * 101}
+    )
+
+    assert response.status_code == 422
+    mocks["create"].assert_not_called()
