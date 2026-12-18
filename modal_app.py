@@ -46,7 +46,8 @@ vllm_image = (
     cpu=4,
     memory=24576,
     startup_timeout=1200,
-    scaledown_window=300,
+    # 질문이 띄엄띄엄 와도 꺼지지 않게 마지막 요청 뒤 15분 동안 켜 둔다(그만큼 GPU 요금).
+    scaledown_window=900,
     # 평소엔 0(쉬면 꺼짐, 다음 첫 요청은 콜드 스타트로 수 분 대기). 시연 때만
     # MODAL_MIN_CONTAINERS=1 modal deploy modal_app.py 로 켜 두고, 끝나면 0으로 다시 배포한다.
     # 1이면 GPU 한 대 요금이 쉬는 동안에도 계속 나간다.
