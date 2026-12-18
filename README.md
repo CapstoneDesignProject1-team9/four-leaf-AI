@@ -214,7 +214,7 @@ modal deploy modal_app.py
 
 - `--p-oracle 0.9`는 학습 예시의 약 10%를 "자료에 답이 없음" 예시로 만듭니다. 이 비율을 높이면 답할 수 있는 질문도 거절하는 경향이 커집니다.
 - LoRA rank는 Modal vLLM의 `--max-lora-rank`(16)를 넘으면 서빙할 수 없습니다.
-- Modal은 5분 동안 요청이 없으면 꺼지고, 다음 첫 질문은 서버가 켜질 때까지 2~6분 걸립니다. 시연처럼 바로 답해야 할 때는 `MODAL_MIN_CONTAINERS=1 modal deploy modal_app.py`로 한 대를 계속 켜 두고, 끝나면 `modal deploy modal_app.py`로 되돌리세요. 켜 두는 동안 GPU 요금이 계속 나갑니다.
+- Modal은 15분 동안 요청이 없으면 꺼지고, 다음 첫 질문은 서버가 켜질 때까지 약 4분(GPU가 부족하면 그 이상) 걸립니다. 채팅 화면을 열면 서버를 미리 깨웁니다. GPU 메모리 스냅샷은 시험해 봤지만 콜드 스타트가 줄지 않아(243초 → 251초) 쓰지 않습니다. 시연처럼 바로 답해야 할 때는 `MODAL_MIN_CONTAINERS=1 modal deploy modal_app.py`로 한 대를 계속 켜 두고, 끝나면 `modal deploy modal_app.py`로 되돌리세요. 켜 두는 동안 GPU 요금이 계속 나갑니다.
 - 평가 방법과 결과는 [eval/README.md](eval/README.md)에 있습니다.
 
 ## 5. 테스트
