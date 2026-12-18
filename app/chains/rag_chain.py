@@ -112,16 +112,30 @@ class BgeM3Embedder:
             길이 1로 정규화한 1024차원 벡터.
 
         Raises:
+            ValueError: 질문이 모델 입력 길이를 넘을 때.
+        """
+        return self.embed_queries([query])[0]
+
+    def embed_queries(self, queries: list[str]) -> list[list[float]]:
+        """여러 질문을 한 번에 임베딩한다. 따로 부를 때보다 거의 질문 수만큼 빠르다.
+
+        Args:
+            queries: 질문 문장들.
+
+        Returns:
+            질문 순서대로 길이 1로 정규화한 1024차원 벡터.
+
+        Raises:
             ValueError: 질문이 모델 입력 길이를 넘을 때. 잘라서 임베딩하면 뜻이 바뀌므로 막는다.
         """
         self.load()
         assert self.model is not None
-        tokens = self.model.tokenizer(query, truncation=False)["input_ids"]
-        if len(tokens) > self.model.max_seq_length:
-            raise ValueError("질문이 BGE-M3 입력 길이를 초과했습니다.")
+        for ids in self.model.tokenizer(queries, truncation=False)["input_ids"]:
+            if len(ids) > self.model.max_seq_length:
+                raise ValueError("질문이 BGE-M3 입력 길이를 초과했습니다.")
         return self.model.encode(
-            [query], normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
-        )[0].tolist()
+            queries, normalize_embeddings=True, convert_to_numpy=True, show_progress_bar=False
+        ).tolist()
 
 
 @dataclass
@@ -347,11 +361,12 @@ def gather_candidates(question: str, target: Term, explicit: bool) -> list[Docum
         학기 필터 전 후보(RRF 순).
     """
     _, _, embedder = _ready()
-    vector = embedder.embed_query(question)
-    dense = search_candidates(vector)
-    if not explicit:
-        with_term = search_candidates(embedder.embed_query(f"{question} {target.label()}"))
-        dense = merge_candidates(dense, with_term)
+    if explicit:
+        vector = embedder.embed_query(question)
+        dense = search_candidates(vector)
+    else:
+        vector, with_term = embedder.embed_queries([question, f"{question} {target.label()}"])
+        dense = merge_candidates(search_candidates(vector), search_candidates(with_term))
     return fuse_rankings(dense, _lexical_candidates(question, vector, target, explicit))
 
 
