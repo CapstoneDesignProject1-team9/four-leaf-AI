@@ -63,6 +63,10 @@ knowledge/vectorstores/
 # 다운로드한 공지 첨부파일
 knowledge/raw/notices/attachments/
 
+# run_pipeline.py 실행 작업 공간과 백업
+knowledge/pipeline_runs/
+knowledge/backups/
+
 # 로컬 데이터 처리 보고서
 knowledge/processed/**/*.report.json
 knowledge/raw/

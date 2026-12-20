@@ -165,6 +165,51 @@ four-leaf-AI/
 
 배포된 색인을 받아 쓰면(1-3) 이 단계는 필요 없습니다. 공지를 새로 반영할 때만 실행합니다. 크롤링·OCR에는 `requests`, `beautifulsoup4`, `pytesseract`, `pypdf`, `pymupdf`, `olefile`, `selenium`과 Tesseract(한국어·영어 데이터)가 필요합니다.
 
+### 3-1. 통합 파이프라인 (`run_pipeline.py`)
+
+공지사항·강의계획서를 `crawl → preprocess → chunk → check → embed` 순서로 한 번에 처리합니다. 에브리타임은 포함하지 않습니다.
+
+- 모든 결과는 `knowledge/pipeline_runs/<실행ID>/`(작업 폴더)와 `knowledge/vectorstores/.staging/`(임시 DB)에만 씁니다. **운영 원본·처리 결과·VectorDB는 `--promote`를 붙였을 때만** 바뀝니다.
+- 각 단계 뒤에 결과를 검증합니다(JSONL 손상, 빈 결과, 중복 ID, 필수 메타데이터, 기존 데이터 누락). 하나라도 실패하면 바로 멈추고 다시 실행할 명령을 알려 줍니다.
+- 강의계획서는 학기별로 누적합니다. 운영 VectorDB에서 검색되던 공지·강좌·학기 데이터가 새 입력에 없으면(원본 없이 색인된 데이터 포함) 색인하지 않고 멈춥니다.
+- 입력 청크와 임베딩 설정이 운영 DB와 같으면 재색인을 건너뜁니다.
+- `--promote`는 운영 DB를 `knowledge/backups/<실행ID>/`로 옮기고 검증된 임시 DB로 바꿉니다. 원본·처리 결과도 백업 후 교체하며, 중간에 실패하거나 중단하면 모두 롤백합니다. **AI 서버를 먼저 끄세요**(Windows는 열린 DB 폴더를 옮길 수 없습니다).
+- 아직 실제 사이트·모델로 검증하지 않아 `run_pipeline.py`의 `REAL_EXECUTION_ENABLED = False`로 실제 실행을 막아 두었습니다. 지금은 `--dry-run`(계획만 출력, 파일·네트워크·모델 사용 없음)만 동작합니다.
+
+```powershell
+# Windows PowerShell (프로젝트 루트)
+.\.venv312\Scripts\python.exe run_pipeline.py --year 2026 --semester 2학기 --dry-run   # 계획 확인
+.\.venv312\Scripts\python.exe run_pipeline.py --year 2026 --semester 2학기              # 첫 실행: 임시 DB까지
+.\.venv312\Scripts\python.exe run_pipeline.py --resume 20261221-153000 --promote        # 결과 확인 후 운영 반영
+```
+
+```bash
+# Linux / macOS
+python run_pipeline.py --year 2026 --semester 2학기 --dry-run
+python run_pipeline.py --year 2026 --semester 2학기
+python run_pipeline.py --resume 20261221-153000 --promote
+```
+
+| 상황 | 명령 |
+| --- | --- |
+| 첫 실행(운영 원본이 없으면 새로 수집) | `python run_pipeline.py --year 2026 --semester 2학기 --min-date 2022-01-01` |
+| 정기 갱신(신규·수정 공지 + 이번 학기 강의계획서) | `python run_pipeline.py --year 2026 --semester 2학기` 확인 후 `--resume <실행ID> --promote` |
+| 한 번에 반영까지 | `python run_pipeline.py --year 2026 --semester 2학기 --promote` |
+| 공지만 / 강의계획서만 | `--corpus notices` / `--corpus syllabi --year 2026 --semester 1학기` |
+| 크롤링 없이 운영 원본으로 다시 처리 | `python run_pipeline.py --skip-crawl` |
+| 색인 전 검사까지만 | `--check-only` |
+| 임베딩 장치 지정(기본 자동: CUDA면 배치 64, 아니면 CPU 배치 8) | `--device cuda` 또는 `--device cpu`, 모델이 캐시에 있으면 `--offline` |
+| 실패·중단 후 이어서 실행(운영 반영 없음) | 실패 메시지의 명령, 예: `python run_pipeline.py --resume <실행ID> --from-stage embed` |
+| 이어서 실행하고 운영 반영까지 | `python run_pipeline.py --resume <실행ID> --from-stage embed --promote` |
+
+- `--resume`은 같은 실행의 옵션을 그대로 쓰고, `state.json`에 기록된 입력·출력 해시가 그대로인 완료 작업만 재사용합니다. `--from-stage`를 주면 그 단계부터 다시 실행합니다.
+- **`--promote`만은 물려받지 않습니다.** 처음에 `--promote`로 실행했더라도 `--resume <실행ID>`만 입력하면 임시 DB까지만 만들고 운영 데이터는 바꾸지 않습니다. 운영에 반영하려면 매번 `--resume <실행ID> --promote`처럼 직접 붙여야 합니다. 실패 시 안내하는 재실행 명령도 운영 데이터를 바꾸지 않는 명령이며, 반영용 명령은 별도 줄에 따로 보여 줍니다.
+- 동시에 두 파이프라인을 돌리면 `knowledge/pipeline_runs/.lock` 때문에 두 번째 실행이 멈춥니다. 비정상 종료로 잠금이 남았으면 실행 중인 것이 없는지 확인하고 그 파일을 지우세요.
+- 반영 후 문제가 있으면 AI 서버를 끄고 `knowledge/backups/<실행ID>/`의 `vectorstores/`·`files/` 아래 경로를 원래 위치로 되돌립니다.
+- 작업 폴더·임시 DB·백업은 자동으로 지우지 않습니다. 디스크가 부족하면 오래된 것부터 지우세요.
+
+### 3-2. 단계별 개별 실행
+
 ```bash
 # 공지사항: 수집 → 전처리 → 청킹 → 색인
 python knowledge/crawlers/crawl_knu_notices.py --min-date 2022-01-01

@@ -9,6 +9,7 @@
 ```bash
 python knowledge/embeddings/embed_notices.py check
 python knowledge/embeddings/embed_notices.py index
+python knowledge/embeddings/embed_notices.py verify   # 색인 결과 검증(모델 불필요)
 python knowledge/embeddings/embed_notices.py search "수강정정 신청 방법은?"
 ```
 
@@ -46,6 +47,7 @@ python knowledge/embeddings/embed_notices.py search "자연어처리개론 강�
 - 전체 파일 검증이 먼저 수행됩니다. 작업 중단 시 완료된 배치는 보존되고, 완료 전까지 검색은 차단됩니다.
 - `index` 실행 중에는 크롤링/청킹 결과 파일을 교체하거나 같은 DB에 다른 `index`를 실행하지 마세요.
 - 입력이 한도를 초과하면 내용을 자동으로 잘라 저장하지 않고 오류로 알려줍니다.
+- `verify`는 모든 입력 청크가 DB에 활성 상태로 있고 해시·벡터(1024차원, 정규화)·컬렉션 메타데이터가 맞는지 확인합니다. `run_pipeline.py`가 임시 DB 검증에 씁니다.
 - `search`는 질문·관련 청크·출처를 확인하는 검색 테스트입니다. 아직 LLM 답변을 생성하지 않습니다.
 - 검색 거리는 정답 확률이 아닙니다. 상위 결과에 정답 공지가 들어오는지 원문과 비교하세요.
 
