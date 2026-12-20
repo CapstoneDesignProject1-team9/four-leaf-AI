@@ -1,7 +1,21 @@
 """경북대 IT대학 강의계획서(공개)를 Selenium으로 수집한다.
 
-연도·학기·학과를 골라 조회한 뒤 과목마다 강의계획서 팝업의 탭(개요, 주차별 계획 등)을 읽어
-JSONL로 저장한다. 이미 저장한 과목은 건너뛰므로 중간에 멈춰도 이어서 수집할 수 있다.
+연도·학기·학과를 골라 조회한 뒤 과목마다 강의계획서 팝업의 탭(개요, 주차별 계획 등)을 읽는다.
+
+저장 방식 (누적 병합):
+    1. 이번 수집 결과는 먼저 임시 파일(--crawl-file, 기본: 출력 옆
+       ``<이름>.crawl-<시각>.jsonl``)에만 쓴다. 기존 원본(--output)은 건드리지 않는다.
+    2. 수집이 정상적으로 끝나면 (연도, 학기, 강좌번호) 기준으로 기존 원본에 병합한다.
+       같은 강좌는 갱신하고, 다른 학기·다른 강좌는 그대로 보존하며, 중복은 하나로 합친다.
+       새 결과가 기존보다 불완전하면(탭 수가 적으면) 기존 레코드를 유지한다.
+    3. 병합 전 기존 원본은 ``<이름>.bak``으로 복사하고, 병합 결과는 원자적으로 교체한다.
+    수집이 실패·중단되거나 결과가 비면 병합하지 않고 임시 파일을 남긴다.
+    (예전의 덮어쓰기 동작은 없어졌고 --append는 호환용으로만 남았다.)
+
+종료 코드:
+    0 정상, 1 실패(조회·브라우저 오류, 결과 없음, 기존 원본 손상), 2 잘못된 인자,
+    3 불완전(일부 강좌 실패, 병합은 됨), 130 사용자 중단.
+    --status-file을 주면 같은 내용을 JSON으로 남긴다.
 
 실행:
     python knowledge/crawlers/crawl_knu_syllabi.py --year 2026 --semester 2학기
@@ -17,9 +31,10 @@ import re
 import sys
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
+import raw_store
 from selenium import webdriver
 from selenium.common.exceptions import (
     StaleElementReferenceException,
@@ -75,7 +90,7 @@ SYLLABUS_TABS = {
 COURSE_FIELDS = tuple(GRID_COLUMNS)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description="경북대학교 IT대학 강의계획서 수집기")
     parser.add_argument("--year", type=int, default=date.today().year, help="개설연도")
@@ -88,7 +103,16 @@ def parse_args() -> argparse.Namespace:
         choices=IT_COLLEGE_DEPARTMENTS,
         help="조회할 IT대학 학과/전공. 생략하면 지정된 5개 모두 조회 (여러 번 지정 가능)",
     )
-    parser.add_argument("--output", type=Path, default=OUTPUT, help="JSONL 결과 파일")
+    parser.add_argument(
+        "--output", type=Path, default=OUTPUT, help="누적 병합할 강의계획서 원본 JSONL"
+    )
+    parser.add_argument(
+        "--crawl-file",
+        type=Path,
+        help="이번 수집 결과를 먼저 쓸 임시 JSONL (기본: 출력 옆 <이름>.crawl-<시각>.jsonl). "
+        "이미 있으면 실패한다",
+    )
+    parser.add_argument("--status-file", type=Path, help="실행 상태(JSON)를 기록할 파일")
     parser.add_argument("--max-courses", type=int, default=0, help="최대 강좌 수 (0은 제한 없음)")
     parser.add_argument("--delay", type=float, default=0.25, help="과목 간 대기 시간(초)")
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="요소 대기 시간(초)")
@@ -98,8 +122,12 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="브라우저에서 강의를 더블클릭하면 상세 내용을 자동 수집하고 창을 닫음",
     )
-    parser.add_argument("--append", action="store_true", help="기존 JSONL에 이어 쓰기")
-    return parser.parse_args()
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="(호환용, 효과 없음) 이제 항상 기존 원본에 누적 병합한다",
+    )
+    return parser.parse_args(argv)
 
 
 def make_driver(headless: bool = False) -> webdriver.Chrome:
@@ -751,14 +779,97 @@ def collect_manual_details(
     return total_saved, False
 
 
-def main() -> int:
-    """강의계획서를 수집한다.
+def default_crawl_file(output: Path) -> Path:
+    """출력 옆에 겹치지 않는 임시 수집 파일 경로를 만든다."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = output.with_name(f"{output.stem}.crawl-{stamp}.jsonl")
+    number = 2
+    while candidate.exists():
+        candidate = output.with_name(f"{output.stem}.crawl-{stamp}-{number}.jsonl")
+        number += 1
+    return candidate
+
+
+def merge_into_output(
+    output: Path, crawl_file: Path, expected_sha256: str | None
+) -> raw_store.MergeStats:
+    """임시 수집 파일을 기존 원본에 누적 병합한다.
+
+    Args:
+        output: 기존 원본(없으면 새로 만든다).
+        crawl_file: 이번 수집 결과.
+        expected_sha256: 수집 시작 때 원본의 해시. 그 사이 원본이 바뀌었으면 병합하지 않는다.
 
     Returns:
-        종료 코드. 실패하면 어느 단계에서 멈췄는지 출력한다.
+        병합 건수.
+
+    Raises:
+        raw_store.RawDataError: 원본이 손상·변경됐거나 유효한 수집 결과가 없을 때.
     """
-    args = parse_args()
-    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        if expected_sha256 is None or raw_store.file_sha256(output) != expected_sha256:
+            raise raw_store.RawDataError(
+                f"수집하는 동안 원본이 바뀌었습니다: {output}. 다시 실행하세요"
+            )
+        existing = raw_store.read_jsonl(output)
+    elif expected_sha256 is not None:
+        raise raw_store.RawDataError(f"수집하는 동안 원본이 사라졌습니다: {output}")
+    else:
+        existing = []
+    crawled = raw_store.read_jsonl(crawl_file)
+    merged, stats = raw_store.merge_syllabi(existing, crawled)
+    if crawled and stats.invalid == len(crawled):
+        raise raw_store.RawDataError("유효한 수집 결과가 없어 원본에 병합하지 않았습니다")
+    backup = raw_store.backup_file(output)
+    raw_store.write_jsonl_atomic(output, merged)
+    if backup:
+        print(f"[백업] {backup}")
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    """강의계획서를 임시 파일에 수집한 뒤 기존 원본에 누적 병합한다.
+
+    Returns:
+        종료 코드. 0 정상, 1 실패, 3 불완전, 130 중단.
+    """
+    args = parse_args(argv)
+    output = args.output.resolve()
+    auto_crawl_file = args.crawl_file is None
+    crawl_file = default_crawl_file(output) if auto_crawl_file else args.crawl_file.resolve()
+    status_info = {
+        "year": args.year,
+        "semester": args.semester,
+        "output": str(output),
+        "crawl_file": str(crawl_file),
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+    def finish(status: str, reason: str = "", **fields) -> int:
+        raw_store.write_status(args.status_file, status, reason=reason, **status_info, **fields)
+        if reason:
+            print(f"[{status}] {reason}", file=sys.stderr if status != "ok" else sys.stdout)
+        return raw_store.STATUS_EXIT_CODES[status]
+
+    raw_store.write_status(args.status_file, raw_store.STATUS_RUNNING, **status_info)
+    if crawl_file.exists():
+        return finish(raw_store.STATUS_FAILED, f"임시 수집 파일이 이미 있습니다: {crawl_file}")
+
+    # 브라우저를 열기 전에 기존 원본이 읽히는지 확인한다. 손상됐으면 수집하지 않는다.
+    existing_sha256 = None
+    if output.exists():
+        try:
+            existing_count = len(raw_store.read_jsonl(output))
+        except (OSError, raw_store.RawDataError) as exc:
+            return finish(raw_store.STATUS_FAILED, f"기존 원본을 읽지 못했습니다: {exc}")
+        existing_sha256 = raw_store.file_sha256(output)
+        print(f"기존 원본: {output} ({existing_count}줄)", flush=True)
+    else:
+        status_info["existing_missing"] = True
+        print(f"[경고] 기존 원본이 없습니다. 수집 결과로 새로 만듭니다: {output}", flush=True)
+
+    crawl_file.parent.mkdir(parents=True, exist_ok=True)
+    counts = {"rows_found": 0, "attempted": 0, "saved": 0, "failed": 0, "unavailable": 0}
     driver = make_driver(args.headless and not args.manual_details)
     stage = "페이지 열기"
     try:
@@ -767,11 +878,10 @@ def main() -> int:
         stage = "연도·학기·대학 선택"
         set_search_filters(driver, args.year, args.semester, args.timeout)
         departments = args.department or list(IT_COLLEGE_DEPARTMENTS)
-        mode = "a" if args.append or args.manual_details else "w"
         total_saved = 0
         total_attempted = 0
         seen_course_codes: set[str] = set()
-        saved_course_keys = load_existing_course_keys(args.output)
+        saved_course_keys = load_existing_course_keys(output)
         commands: queue.Queue[str] = queue.Queue()
         ready_for_command = threading.Event()
         if args.manual_details:
@@ -781,10 +891,12 @@ def main() -> int:
                 daemon=True,
             ).start()
 
-        with args.output.open(mode, encoding="utf-8", newline="\n") as output:
+        # "x": 이미 있는 파일은 절대 덮어쓰지 않는다.
+        with crawl_file.open("x", encoding="utf-8", newline="\n") as output_file:
             for department in departments:
                 stage = f"{department} 선택 및 조회"
                 rows = search_department(driver, department, args.timeout)
+                counts["rows_found"] += len(rows)
                 print(
                     f"검색 완료: {args.year} {args.semester}, {department} {len(rows)}개 강좌",
                     flush=True,
@@ -792,7 +904,7 @@ def main() -> int:
                 if args.manual_details:
                     total_saved, should_stop = collect_manual_details(
                         driver,
-                        output,
+                        output_file,
                         department,
                         rows,
                         args.timeout,
@@ -820,34 +932,94 @@ def main() -> int:
                     )
                     handles = open_course_detail(driver, row, args.timeout)
                     if handles is None:
+                        # 강의계획서를 등록하지 않은 강좌도 여기로 온다. 실패로 세지 않는다.
+                        counts["unavailable"] += 1
                         print("  [강의계획서 없음 또는 열기 실패]")
                         continue
                     try:
                         details = read_syllabus_tabs(driver, args.timeout)
-                        save_item(output, row, details)
-                        total_saved += 1
-                        print(f"  [저장] {args.output}")
+                        if not any(text.strip() for text in details.values()):
+                            counts["failed"] += 1
+                            print("  [상세 내용 없음: 저장하지 않음]")
+                        else:
+                            save_item(output_file, row, details)
+                            total_saved += 1
+                            print(f"  [임시 저장] {crawl_file}")
                     except (TimeoutException, WebDriverException) as exc:
+                        counts["failed"] += 1
                         print(f"  [상세 읽기 실패] {exc}")
                     finally:
                         close_course_detail(driver, handles)
                     time.sleep(max(args.delay, 0))
                 if args.max_courses > 0 and total_attempted >= args.max_courses:
                     break
-
-        print(f"완료: {total_saved}개 강좌 저장, 저장 위치: {args.output}")
-        return 0
-    except TimeoutException as exc:
-        print(f"[시간 초과] 조회 결과가 나타나지 않았습니다: {exc}", file=sys.stderr)
-        return 1
-    except WebDriverException as exc:
-        print(
-            f"[Selenium 오류: {stage}] {exc.msg if isinstance(exc, WebDriverException) else exc}",
-            file=sys.stderr,
+        counts["attempted"] = total_attempted
+        counts["saved"] = total_saved
+    except KeyboardInterrupt:
+        return finish(
+            raw_store.STATUS_INTERRUPTED,
+            f"사용자가 중단했습니다. 기존 원본은 그대로이며 수집분은 {crawl_file}에 남아 있습니다",
+            counts=counts,
         )
-        return 1
+    except TimeoutException as exc:
+        return finish(
+            raw_store.STATUS_FAILED,
+            f"[시간 초과: {stage}] {exc}. 기존 원본은 바꾸지 않았습니다",
+            counts=counts,
+        )
+    except WebDriverException as exc:
+        return finish(
+            raw_store.STATUS_FAILED,
+            f"[Selenium 오류: {stage}] {exc.msg}. 기존 원본은 바꾸지 않았습니다",
+            counts=counts,
+        )
+    except Exception as exc:
+        finish(
+            raw_store.STATUS_FAILED,
+            f"[예상하지 못한 오류: {stage}] {type(exc).__name__}: {exc}",
+            counts=counts,
+        )
+        raise
     finally:
         driver.quit()
+
+    if counts["rows_found"] == 0:
+        return finish(
+            raw_store.STATUS_EMPTY,
+            f"{args.year} {args.semester} 조회 결과가 없습니다. 기존 원본은 바꾸지 않았습니다",
+            counts=counts,
+        )
+    if counts["saved"] == 0:
+        return finish(
+            raw_store.STATUS_EMPTY,
+            "저장한 강의계획서가 없습니다. 기존 원본은 바꾸지 않았습니다",
+            counts=counts,
+        )
+
+    try:
+        merge_stats = merge_into_output(output, crawl_file, existing_sha256)
+    except (OSError, raw_store.RawDataError) as exc:
+        return finish(
+            raw_store.STATUS_FAILED,
+            f"병합 실패: {exc}. 기존 원본은 바꾸지 않았고 수집분은 {crawl_file}에 남아 있습니다",
+            counts=counts,
+        )
+    print(f"[병합] {merge_stats.summary()}")
+    for issue in merge_stats.issues:
+        print(f"  [병합 제외] {issue}")
+
+    status = raw_store.STATUS_OK
+    reason = ""
+    if counts["failed"] or merge_stats.invalid:
+        status = raw_store.STATUS_INCOMPLETE
+        reason = (
+            f"상세 수집 실패 {counts['failed']}개, 병합 제외 {merge_stats.invalid}개. "
+            "성공한 강좌만 병합했습니다"
+        )
+    elif auto_crawl_file:
+        crawl_file.unlink()
+    print(f"완료: {counts['saved']}개 강좌 수집, 저장 위치: {output}")
+    return finish(status, reason, counts=counts, merge=merge_stats.to_dict())
 
 
 if __name__ == "__main__":

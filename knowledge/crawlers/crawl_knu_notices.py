@@ -17,14 +17,25 @@
 기존 JSONL의 빈 PDF 텍스트만 복구:
     python crawl_knu_notices.py --repair-pdfs
 
+다른 위치에 저장 (run_pipeline.py가 작업 폴더에서 실행할 때 사용):
+    python crawl_knu_notices.py --output <작업폴더>/knu_notices_all.jsonl \
+        --attachment-dir <작업폴더>/attachments --status-file <작업폴더>/crawl_status.json
+
 파일 위치
 ---------
 <repo>/knowledge/crawlers/crawl_knu_notices.py
 
-저장 위치
+저장 위치 (기본값, --output/--attachment-dir로 변경 가능)
 ---------
 <repo>/knowledge/raw/notices/knu_notices_all.jsonl
 <repo>/knowledge/raw/notices/attachments/
+
+종료 코드
+---------
+0 정상, 1 실패(목록 요청 실패·1페이지 게시글 없음·예상하지 못한 오류),
+2 잘못된 인자, 3 불완전(일부 게시글 상세 수집 실패), 130 사용자 중단.
+--status-file을 주면 같은 내용을 JSON으로 남긴다. 시작 시 "running"을 써 두므로
+프로세스가 강제 종료되면 "running"이 남는다.
 
 저장 정책
 ---------
@@ -75,6 +86,7 @@ from typing import Literal
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import pytesseract
+import raw_store
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageOps
@@ -216,7 +228,7 @@ Mode = Literal["full", "resume", "update"]
 # ============================================================
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """명령줄 인자를 읽는다."""
     parser = argparse.ArgumentParser(description="경북대학교 컴퓨터학부 공지사항 수집기")
     mode = parser.add_mutually_exclusive_group()
@@ -246,7 +258,24 @@ def parse_args() -> argparse.Namespace:
         default=0,
         help="테스트용 최대 페이지 수. 0이면 제한 없음",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=OUTPUT,
+        help=f"공지 JSONL 경로 (기본: {OUTPUT.relative_to(PROJECT_ROOT).as_posix()})",
+    )
+    parser.add_argument(
+        "--attachment-dir",
+        type=Path,
+        default=ATTACHMENT_DIR,
+        help=f"첨부파일 저장 폴더 (기본: {ATTACHMENT_DIR.relative_to(PROJECT_ROOT).as_posix()})",
+    )
+    parser.add_argument(
+        "--status-file",
+        type=Path,
+        help="실행 상태(JSON)를 기록할 파일. 생략하면 기록하지 않음",
+    )
+    return parser.parse_args(argv)
 
 
 def configure_tesseract() -> bool:
@@ -533,13 +562,14 @@ def reset_full_output() -> None:
     print(f"[생성 완료] {OUTPUT}")
 
 
-def append_jsonl_item(item: dict, output: Path = OUTPUT) -> None:
+def append_jsonl_item(item: dict, output: Path | None = None) -> None:
     """공지 하나를 JSONL 끝에 덧붙이고 디스크에 바로 쓴다.
 
     Args:
         item: 공지 레코드.
-        output: 출력 JSONL.
+        output: 출력 JSONL. 생략하면 현재 ``OUTPUT``(--output 반영).
     """
+    output = output or OUTPUT
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("a", encoding="utf-8", newline="\n") as file:
         file.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -547,13 +577,14 @@ def append_jsonl_item(item: dict, output: Path = OUTPUT) -> None:
         os.fsync(file.fileno())
 
 
-def atomic_write_jsonl(items: Iterable[dict], output: Path = OUTPUT) -> None:
+def atomic_write_jsonl(items: Iterable[dict], output: Path | None = None) -> None:
     """공지 전체를 임시 파일에 쓴 뒤 바꿔치기해 저장한다.
 
     Args:
         items: 공지 레코드.
-        output: 출력 JSONL.
+        output: 출력 JSONL. 생략하면 현재 ``OUTPUT``(--output 반영).
     """
+    output = output or OUTPUT
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_suffix(output.suffix + ".tmp")
     with temp.open("w", encoding="utf-8", newline="\n") as file:
@@ -1611,7 +1642,10 @@ def parse_saved_date(item: dict | None) -> datetime | None:
         return None
 
 
-def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
+ATTACHMENT_FAILURES = frozenset({"request_failed", "save_failed"})
+
+
+def crawl(mode: Mode = "update", max_pages: int = 0) -> dict:
     """공지 목록을 페이지별로 돌며 새 공지·수정된 공지를 수집한다.
 
     ``update`` 모드는 저장한 공지보다 오래된 페이지에 닿으면 멈춘다. 공지마다 본문, 이미지 OCR,
@@ -1620,6 +1654,11 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
     Args:
         mode: ``full``(전체 재수집), ``resume``(이어받기), ``update``(새 공지만).
         max_pages: 최대 페이지 수. 0이면 끝까지.
+
+    Returns:
+        ``status``(ok·failed·incomplete·interrupted), ``reason``, ``stats``, ``pages``를 담은 결과.
+        목록 요청이 실패하거나 1페이지에 게시글이 없으면 failed, 게시글 상세 수집이 일부 실패하면
+        incomplete다. 첨부파일 다운로드 실패는 상태를 바꾸지 않고 ``attachment_failed``로 센다.
     """
     session = make_session()
     ocr_enabled = configure_tesseract()
@@ -1639,7 +1678,10 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
         "empty": 0,
         "failed": 0,
         "lightweight_skip": 0,
+        "attachment_failed": 0,
     }
+    status = raw_store.STATUS_OK
+    reason = ""
 
     print("=" * 72)
     print(f"모드: {mode_name(mode)}")
@@ -1665,6 +1707,8 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
             except requests.RequestException as exc:
                 print(f"[목록 요청 실패] {page_url}: {exc}")
                 stats["failed"] += 1
+                status = raw_store.STATUS_FAILED
+                reason = f"{page}페이지 목록 요청 실패: {exc}"
                 break
 
             soup = BeautifulSoup(response.text, "html.parser")
@@ -1675,6 +1719,10 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
             ]
             if not posts:
                 print(f"[종료] {page}페이지에서 게시글을 찾지 못했습니다.")
+                if page == 1:
+                    # 첫 페이지가 비면 사이트 구조 변경·접속 차단 등으로 본다.
+                    status = raw_store.STATUS_FAILED
+                    reason = "1페이지에서 게시글을 찾지 못했습니다 (사이트 구조 변경 또는 접속 문제)"
                 break
 
             print(f"\n[페이지 {page}] {len(posts)}개")
@@ -1734,6 +1782,11 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
                         continue
 
                 item = materialize_item(session, snapshot, ocr_enabled, previous_item=old_item)
+                stats["attachment_failed"] += sum(
+                    1
+                    for attachment in item["attachments"]
+                    if attachment.get("text_extraction") in ATTACHMENT_FAILURES
+                )
 
                 if not item["content"].strip() and not item["ocr_text"].strip():
                     if not any(str(a.get("text", "")).strip() for a in item["attachments"]):
@@ -1794,12 +1847,18 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
             time.sleep(PAGE_DELAY)
 
     except KeyboardInterrupt:
+        status = raw_store.STATUS_INTERRUPTED
+        reason = "사용자가 크롤링을 중단했습니다"
         print("\n[중단] 사용자가 크롤링을 중단했습니다.")
         print("[중단] 이미 [즉시 저장]된 게시글은 JSONL에 그대로 남아 있습니다.")
         if mode == "full":
             print("[안내] 다음에는 --resume-full로 실행하면 기존 진행분을 유지하고 이어받습니다.")
     finally:
         session.close()
+
+    if status == raw_store.STATUS_OK and stats["failed"]:
+        status = raw_store.STATUS_INCOMPLETE
+        reason = f"게시글 {stats['failed']}개의 상세 수집에 실패했습니다"
 
     print("\n" + "=" * 72)
     print("크롤링 종료")
@@ -1810,25 +1869,67 @@ def crawl(mode: Mode = "update", max_pages: int = 0) -> None:
     print(f"기준일 이전: {stats['old']}개")
     print(f"텍스트 없음: {stats['empty']}개")
     print(f"요청/처리 실패: {stats['failed']}개")
+    print(f"첨부파일 실패: {stats['attachment_failed']}개")
     print(f"JSONL: {OUTPUT}")
     if OUTPUT.exists():
         print(f"JSONL 크기: {OUTPUT.stat().st_size:,} bytes")
+    print(f"상태: {status}" + (f" — {reason}" if reason else ""))
     print("=" * 72)
+    return {"status": status, "reason": reason, "stats": stats, "pages": page}
 
 
-if __name__ == "__main__":
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    """인자를 읽어 수집을 실행하고 종료 코드를 돌려준다.
+
+    Returns:
+        0 정상, 1 실패, 3 불완전, 130 중단.
+    """
+    global CURRENT_MIN_DATE, OUTPUT, ATTACHMENT_DIR
+
+    args = parse_args(argv)
     try:
         CURRENT_MIN_DATE = datetime.strptime(args.min_date, "%Y-%m-%d")
     except ValueError as exc:
         raise SystemExit("--min-date는 YYYY-MM-DD 형식이어야 합니다.") from exc
+    OUTPUT = args.output.resolve()
+    ATTACHMENT_DIR = args.attachment_dir.resolve()
 
     if args.repair_pdfs:
-        configure_tesseract()
-        repair_existing_pdf_text()
+        mode = "repair"
     elif args.full:
-        crawl(mode="full", max_pages=max(0, args.max_pages))
+        mode = "full"
     elif args.resume_full:
-        crawl(mode="resume", max_pages=max(0, args.max_pages))
+        mode = "resume"
     else:
-        crawl(mode="update", max_pages=max(0, args.max_pages))
+        mode = "update"
+    status_info = {
+        "mode": mode,
+        "output": str(OUTPUT),
+        "attachment_dir": str(ATTACHMENT_DIR),
+        "min_date": args.min_date,
+        "max_pages": max(0, args.max_pages),
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    raw_store.write_status(args.status_file, raw_store.STATUS_RUNNING, **status_info)
+    try:
+        if mode == "repair":
+            configure_tesseract()
+            repair_existing_pdf_text()
+            result = {"status": raw_store.STATUS_OK, "reason": "", "stats": {}}
+        else:
+            result = crawl(mode=mode, max_pages=max(0, args.max_pages))
+    except Exception as exc:
+        raw_store.write_status(
+            args.status_file,
+            raw_store.STATUS_FAILED,
+            reason=f"예상하지 못한 오류: {type(exc).__name__}: {exc}",
+            **status_info,
+        )
+        raise
+    status = result.pop("status")
+    raw_store.write_status(args.status_file, status, **status_info, **result)
+    return raw_store.STATUS_EXIT_CODES[status]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

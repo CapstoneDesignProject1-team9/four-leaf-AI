@@ -5,6 +5,7 @@
 검사: python knowledge/embeddings/embed_notices.py check
 저장: python knowledge/embeddings/embed_notices.py index
 검색: python knowledge/embeddings/embed_notices.py search "수강정정 신청 방법"
+색인 검증(모델 없이): python knowledge/embeddings/embed_notices.py verify --db <DB 경로>
 강의계획서 확인: python knowledge/embeddings/embed_notices.py check --corpus syllabi
 강의계획서 저장: python knowledge/embeddings/embed_notices.py index --corpus syllabi
 강의계획서 검색: python knowledge/embeddings/embed_notices.py search "자연어처리개론 강의 내용" --corpus syllabi
@@ -441,6 +442,80 @@ def index(args):
     return report
 
 
+def verify(args):
+    """색인이 입력 청크와 정확히 맞는지 검사한다. 모델을 불러오지 않고 DB도 바꾸지 않는다.
+
+    확인 항목: 색인 상태(ready), 모델 revision, 입력 파일 해시, 활성 청크 수,
+    모든 입력 청크의 존재·활성·본문 해시, 벡터 차원·정규화·유한값.
+
+    Args:
+        args: 명령줄 인자.
+
+    Returns:
+        검사 보고서.
+
+    Raises:
+        ValueError: 하나라도 맞지 않을 때(사유 목록 포함).
+    """
+    import numpy as np
+
+    rows = {row["chunk_id"]: row for row in read_rows(args.input)}
+    if not rows:
+        raise ValueError("입력이 비었습니다")
+    _, collection = open_collection(args.db, collection_name=args.collection)
+    meta = collection.metadata or {}
+    problems = []
+    if meta.get("index_state") != "ready":
+        problems.append(f"index_state가 ready가 아닙니다: {meta.get('index_state')}")
+    if not meta.get("model_revision"):
+        problems.append("model_revision이 없습니다")
+    if meta.get("input_sha256") != input_digest(args.input):
+        problems.append("색인에 기록된 입력 해시가 현재 입력과 다릅니다")
+    if meta.get("active_chunks") != len(rows):
+        problems.append(f"active_chunks {meta.get('active_chunks')} ≠ 입력 청크 {len(rows)}")
+
+    missing = inactive = changed = 0
+    for batch in batches(list(rows), 500):
+        got = collection.get(ids=batch, include=["metadatas", "embeddings"])
+        found = dict(zip(got["ids"], got["metadatas"]))
+        missing += len(set(batch) - set(found))
+        for chunk_id, metadata in found.items():
+            if not (metadata or {}).get("active"):
+                inactive += 1
+            if (metadata or {}).get("content_hash") != rows[chunk_id]["content_hash"]:
+                changed += 1
+        vectors = np.asarray(got["embeddings"], dtype=np.float64)
+        if len(got["ids"]) and (
+            vectors.shape != (len(got["ids"]), SPEC["dimension"])
+            or not np.isfinite(vectors).all()
+            or not np.allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=1e-3)
+        ):
+            problems.append("벡터 차원·정규화·유한값이 맞지 않는 청크가 있습니다")
+    if missing:
+        problems.append(f"색인에 없는 입력 청크 {missing}개")
+    if inactive:
+        problems.append(f"비활성으로 표시된 입력 청크 {inactive}개")
+    if changed:
+        problems.append(f"본문 해시가 다른 청크 {changed}개")
+    active_total = len(collection.get(where={"active": True}, include=[])["ids"])
+    if active_total != len(rows):
+        problems.append(f"검색 대상(active) 청크 {active_total}개 ≠ 입력 청크 {len(rows)}개")
+
+    report = {
+        "db": str(args.db.resolve()),
+        "collection": args.collection,
+        "chunks": len(rows),
+        "active_in_db": active_total,
+        "total_in_db": collection.count(),
+        "model_revision": meta.get("model_revision"),
+        "problems": problems,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if problems:
+        raise ValueError("색인 검증 실패: " + "; ".join(problems))
+    return report
+
+
 def search(args):
     """색인에서 질문과 가까운 청크를 찾아 출력한다.
 
@@ -483,9 +558,9 @@ def search(args):
 
 
 def main():
-    """명령(check, index, search)을 실행한다."""
+    """명령(check, index, verify, search)을 실행한다."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["check", "index", "search"])
+    parser.add_argument("command", choices=["check", "index", "verify", "search"])
     parser.add_argument("question", nargs="?")
     parser.add_argument("--corpus", choices=tuple(CORPUS_DEFAULTS), default="notices")
     parser.add_argument("--input", type=Path, help="입력 청크 JSONL (선택한 코퍼스 기본값 사용)")
@@ -511,6 +586,8 @@ def main():
             print(json.dumps(report, ensure_ascii=False, indent=2))
         elif args.command == "index":
             index(args)
+        elif args.command == "verify":
+            verify(args)
         else:
             search(args)
     except ImportError as exc:
